@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Subhom Bazaar</string>
+    <string name="business_full_name">Mahadeb Rajlakshi Biswas Subhom</string>
+    <string name="business_domain">mahadebrajlakshibiswassubhom.com</string>
+    <string name="permission_camera_rationale">Camera access is used only when you choose to capture product photos, review images, or your profile picture.</string>
+    <string name="permission_location_rationale">Location access helps auto-fill your delivery or pickup address and find nearby delivery availability.</string>
+    <string name="permission_notifications_rationale">Notification permission lets us send order updates, payment confirmations, and Live Sale alerts.</string>
+    <string name="permission_mic_rationale">Microphone access lets you search products using your voice.</string>
+</resources>

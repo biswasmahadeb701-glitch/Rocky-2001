@@ -1,0 +1,76 @@
+name: Daily Domain, Hosting & SSL Expiry Monitor
+
+on:
+  schedule:
+    # Runs daily at 03:00 UTC (08:30 IST)
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: "Domain hostname to inspect for TLS/SSL expiry"
+        required: false
+        default: "mahadebrajlakshibiswassubhom.com"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check-ssl-and-domain-expiry:
+    name: Inspect SSL Certificate & Domain Renewal Windows
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check TLS/SSL Certificate Expiry (30/15/7/3/1 day alerts)
+        env:
+          TARGET_DOMAIN: ${{ inputs.domain || vars.PRIMARY_WEBSITE_DOMAIN || 'mahadebrajlakshibiswassubhom.com' }}
+        run: |
+          DOMAIN=$(echo "$TARGET_DOMAIN" | sed 's|https://||;s|http://||;s|/.*||')
+          echo "Checking TLS certificate for: $DOMAIN"
+
+          CERT_END=$(echo | timeout 15 openssl s_client -servername "$DOMAIN" -connect "$DOMAIN:443" 2>/dev/null \
+            | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true)
+
+          if [ -z "$CERT_END" ]; then
+            echo "::warning::Unable to fetch live TLS certificate for $DOMAIN."
+            {
+              echo "### Expiry Monitor Summary"
+              echo "- **Domain**: \`$DOMAIN\`"
+              echo "- **SSL Check**: Could not reach port 443"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          END_EPOCH=$(date -d "$CERT_END" +%s)
+          NOW_EPOCH=$(date +%s)
+          DAYS_LEFT=$(( (END_EPOCH - NOW_EPOCH) / 86400 ))
+          echo "SSL expires on: $CERT_END ($DAYS_LEFT days remaining)"
+
+          ALERT_TIER="OK"
+          if [ "$DAYS_LEFT" -le 0 ]; then
+            ALERT_TIER="EXPIRED"
+            echo "::error::CRITICAL! SSL certificate for $DOMAIN has EXPIRED."
+          elif [ "$DAYS_LEFT" -le 1 ]; then
+            ALERT_TIER="1_DAY"
+            echo "::error::CRITICAL! SSL certificate for $DOMAIN expires in $DAYS_LEFT day(s)."
+          elif [ "$DAYS_LEFT" -le 3 ]; then
+            ALERT_TIER="3_DAYS"
+            echo "::error::Warning! Your website SSL certificate ($DOMAIN) will expire in $DAYS_LEFT days. Please renew immediately."
+          elif [ "$DAYS_LEFT" -le 7 ]; then
+            ALERT_TIER="7_DAYS"
+            echo "::warning::SSL certificate for $DOMAIN expires in $DAYS_LEFT days."
+          elif [ "$DAYS_LEFT" -le 15 ]; then
+            ALERT_TIER="15_DAYS"
+            echo "::warning::SSL certificate for $DOMAIN expires in $DAYS_LEFT days."
+          elif [ "$DAYS_LEFT" -le 30 ]; then
+            ALERT_TIER="30_DAYS"
+            echo "::notice::SSL certificate for $DOMAIN expires in $DAYS_LEFT days."
+          fi
+
+          {
+            echo "### Daily Domain & SSL Expiry Report"
+            echo "- **Domain**: \`$DOMAIN\`"
+            echo "- **SSL Expiry Date**: \`$CERT_END\`"
+            echo "- **Days Remaining**: \`$DAYS_LEFT\`"
+            echo "- **Alert Tier**: \`$ALERT_TIER\`"
+          } >> "$GITHUB_STEP_SUMMARY"

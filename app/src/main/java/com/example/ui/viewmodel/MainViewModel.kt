@@ -1,0 +1,1759 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.data.local.*
+import com.example.data.repository.FinancialLedgerCalculator
+import com.example.data.repository.InventoryRepository
+import com.example.data.repository.ResellCalculator
+import com.example.data.repository.ResellDashboardSummary
+import com.example.data.repository.SubhomRepository
+import com.example.media.CopiedMediaInfo
+import com.example.media.MediaKind
+import com.example.media.MediaStorageHelper
+import com.example.media.UploadStatus
+import com.example.media.VisualProductMatcher
+import com.example.media.VisualSearchResponse
+import com.example.ai.AdminAiRepository
+import com.example.system.AdminCommandController
+import com.example.system.ConfigValidationResult
+import com.example.system.RuntimeAppConfig
+import com.example.system.RuntimeConfigValidator
+import com.example.system.SelfHealingEngine
+import com.example.system.SystemVerificationReport
+import com.example.update.*
+import com.example.util.AppHealthMonitor
+import com.example.util.DeviceActions
+import com.example.util.HealthSnapshot
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+sealed interface CameraSearchState {
+    data object Idle : CameraSearchState
+    data class Analyzing(val imageUri: Uri) : CameraSearchState
+    data class Results(val imageUri: Uri, val response: VisualSearchResponse) : CameraSearchState
+}
+
+enum class SortOption(val label: String) {
+    NEWEST("Newest"),
+    POPULAR("Popular"),
+    PRICE_LOW("Price: Low to High"),
+    PRICE_HIGH("Price: High to Low")
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val db = SubhomDatabase.getInstance(application)
+    private val prefs = AppPreferences(application)
+    private val inventoryRepo = InventoryRepository(db.productDao())
+    private val repo = SubhomRepository(db.subhomDao(), prefs, inventoryRepo)
+    private val updateManager = AppUpdateManager(application)
+    private var downloadJob: Job? = null
+
+    val settings: StateFlow<UserSettingsState> = repo.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserSettingsState())
+
+    val runtimeConfig: StateFlow<RuntimeAppConfig> = settings
+        .map { RuntimeAppConfig.fromJson(it.runtimeConfigJson) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), RuntimeAppConfig())
+
+    val systemHealthLogs: StateFlow<List<SystemHealthLogEntity>> = repo.systemHealthLogs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val configCheckpoints: StateFlow<List<ConfigCheckpointEntity>> = repo.configCheckpoints
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allProducts: StateFlow<List<ProductEntity>> = repo.products
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val draftProducts: StateFlow<List<ProductEntity>> = allProducts
+        .map { list -> list.filter { !it.isPublicPublished } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val lowStockProducts: StateFlow<List<ProductEntity>> = repo.lowStockProducts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val cartItems: StateFlow<List<CartItemEntity>> = repo.cartItems
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val orders: StateFlow<List<OrderEntity>> = repo.orders
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val supplierProfile: StateFlow<SupplierProfileEntity?> = repo.supplierProfile
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val deliveryPartners: StateFlow<List<DeliveryPartnerEntity>> = repo.deliveryPartners
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val followedShops: StateFlow<List<FollowedShopEntity>> = repo.followedShops
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val inquiries: StateFlow<List<InquiryMessageEntity>> = repo.inquiries
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val ledgerEntries: StateFlow<List<WalletLedgerEntryEntity>> = repo.ledgerEntries
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val updateHistory: StateFlow<List<AppUpdateRecordEntity>> = repo.updateHistory
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val mediaAssets: StateFlow<List<MediaAssetEntity>> = repo.mediaAssets
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val publicMediaAssets: StateFlow<List<MediaAssetEntity>> = repo.publicMediaAssets
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val resellProducts: StateFlow<List<ResellProductEntity>> = repo.resellProducts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val resellOrders: StateFlow<List<ResellOrderEntity>> = repo.resellOrders
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val resellerBankDetails: StateFlow<ResellerBankDetailsEntity?> = repo.resellerBankDetails
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val directPayoutTransactions: StateFlow<List<DirectPayoutTransactionEntity>> = repo.directPayoutTransactions
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val canUseDirectPayout: StateFlow<Boolean> = settings
+        .map { com.example.data.repository.DirectPayoutAccessPolicy.canUseDirectPayout(it.isLoggedIn, it.userRole) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val pricingAuditLogs: StateFlow<List<PricingAuditLogEntity>> = repo.pricingAuditLogs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val threePartyWalletSummary: StateFlow<com.example.data.repository.ThreePartyWalletSummary> = combine(
+        ledgerEntries,
+        orders
+    ) { entries, orderList ->
+        com.example.data.repository.LedgerWalletCalculator.computeBalances(entries, orderList)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        com.example.data.repository.ThreePartyWalletSummary(
+            ownerWalletBalance = com.example.data.repository.MoneyMath.ZERO,
+            resellerWalletBalance = com.example.data.repository.MoneyMath.ZERO,
+            deliveryPartnerWalletBalance = com.example.data.repository.MoneyMath.ZERO,
+            supplierPayableBalance = com.example.data.repository.MoneyMath.ZERO,
+            heldUnreleasedTotal = com.example.data.repository.MoneyMath.ZERO
+        )
+    )
+
+    val codReconciliationRows: StateFlow<List<com.example.data.repository.CodReconciliationRow>> = orders
+        .map { com.example.data.repository.LedgerWalletCalculator.buildCodReconciliation(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _cacheV2Status = MutableStateFlow(com.example.system.CacheVersionManager.readStatus(application))
+    val cacheV2Status: StateFlow<com.example.system.CacheVersionManager.CacheStatus> = _cacheV2Status.asStateFlow()
+
+    val resellDashboardSummary: StateFlow<ResellDashboardSummary> = combine(
+        resellProducts,
+        resellOrders,
+        settings
+    ) { products, ordersList, currentSettings ->
+        ResellCalculator.computeDashboardSummary(
+            resellProducts = products,
+            resellOrders = ordersList,
+            walletBalanceInr = currentSettings.walletBalanceInr
+        )
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        ResellDashboardSummary(0, 0, 0, 0, 0.0, 0.0, 0.0)
+    )
+
+    private val uploadJobs = mutableMapOf<Long, Job>()
+
+    private val _cameraSearchState = MutableStateFlow<CameraSearchState>(CameraSearchState.Idle)
+    val cameraSearchState: StateFlow<CameraSearchState> = _cameraSearchState.asStateFlow()
+
+    private val _updateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val updateState: StateFlow<AppUpdateState> = _updateState.asStateFlow()
+
+    private val _showUpdateDialog = MutableStateFlow(false)
+    val showUpdateDialog: StateFlow<Boolean> = _showUpdateDialog.asStateFlow()
+
+    val healthSnapshot: StateFlow<HealthSnapshot> = AppHealthMonitor.snapshot
+
+    private val _verificationReport = MutableStateFlow<SystemVerificationReport?>(null)
+    val verificationReport: StateFlow<SystemVerificationReport?> = _verificationReport.asStateFlow()
+
+    val adminController = AdminCommandController(
+        app = application,
+        scope = viewModelScope,
+        repo = repo,
+        prefs = prefs,
+        aiRepo = AdminAiRepository(),
+        onToast = { emitToast(it) },
+        onRunVerification = { reason -> runFullVerificationAndSelfHeal(reason) }
+    )
+
+    private val safeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        val msg = throwable.message ?: throwable::class.java.simpleName
+        AppHealthMonitor.recordRecovered(
+            source = "ViewModel",
+            issue = msg,
+            recoveryAction = "Isolated coroutine error and preserved app state"
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                repo.insertSystemHealthLog(
+                    SystemHealthLogEntity(
+                        severity = "WARNING",
+                        category = "RUNTIME",
+                        source = "ViewModelWatchdog",
+                        issue = msg,
+                        rootCause = throwable::class.java.name,
+                        repairAction = "Isolated coroutine failure without disrupting UI",
+                        verificationStatus = "VERIFIED"
+                    )
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _selectedCategory = MutableStateFlow("All")
+    val selectedCategory: StateFlow<String> = _selectedCategory.asStateFlow()
+
+    private val _sortOption = MutableStateFlow(SortOption.NEWEST)
+    val sortOption: StateFlow<SortOption> = _sortOption.asStateFlow()
+
+    private val _inStockOnly = MutableStateFlow(false)
+    val inStockOnly: StateFlow<Boolean> = _inStockOnly.asStateFlow()
+
+    private val _internationalOnly = MutableStateFlow(false)
+    val internationalOnly: StateFlow<Boolean> = _internationalOnly.asStateFlow()
+
+    private val _shareDialogProduct = MutableStateFlow<ProductEntity?>(null)
+    val shareDialogProduct: StateFlow<ProductEntity?> = _shareDialogProduct.asStateFlow()
+
+    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
+
+    val filteredProducts: StateFlow<List<ProductEntity>> = combine(
+        allProducts,
+        _searchQuery,
+        _selectedCategory,
+        _sortOption,
+        _inStockOnly,
+        _internationalOnly
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        val products = values[0] as List<ProductEntity>
+        val query = (values[1] as String).trim()
+        val category = values[2] as String
+        val sort = values[3] as SortOption
+        val inStock = values[4] as Boolean
+        val intl = values[5] as Boolean
+
+        products.filter { p ->
+            p.isPublicPublished &&
+                (query.isEmpty() ||
+                    p.title.contains(query, ignoreCase = true) ||
+                    p.category.contains(query, ignoreCase = true) ||
+                    p.supplierName.contains(query, ignoreCase = true)) &&
+                (category == "All" || p.category.equals(category, ignoreCase = true)) &&
+                (!inStock || p.stockQty > 0) &&
+                (!intl || p.isInternationalShipping)
+        }.let { list ->
+            when (sort) {
+                SortOption.NEWEST -> list.sortedByDescending { it.createdAtMillis }
+                SortOption.POPULAR -> list.sortedByDescending { it.reviewCount }
+                SortOption.PRICE_LOW -> list.sortedBy { it.sellingPriceInr }
+                SortOption.PRICE_HIGH -> list.sortedByDescending { it.sellingPriceInr }
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    init {
+        viewModelScope.launch(safeExceptionHandler) {
+            _cacheV2Status.value = com.example.system.CacheVersionManager.syncAndMigrate(
+                getApplication(),
+                BuildConfig.VERSION_CODE
+            )
+            SubhomDatabase.seedInitialCatalog(db.subhomDao())
+            val purged = repo.purgeExpiredOutOfStock()
+            if (purged > 0) {
+                emitToast("$purged expired out-of-stock item(s) removed after 48 hours")
+            }
+            val currentSettings = prefs.settingsFlow.first()
+            if (repo.getActiveCheckpoint() == null) {
+                repo.saveConfigCheckpoint(
+                    summary = "Baseline Subhom Bazaar Design",
+                    commandText = "Initial factory setup",
+                    configJson = currentSettings.runtimeConfigJson.ifBlank { RuntimeAppConfig().toJson() },
+                    verifiedPassed = true
+                )
+            }
+            runFullVerificationAndSelfHeal("Startup Watchdog")
+            if (currentSettings.autoCheckUpdates) {
+                checkForAppUpdate(manual = false, overrideUrl = currentSettings.updateFeedUrl)
+            }
+
+            // Continuous background monitoring & self-healing watchdog loop
+            while (true) {
+                delay(45_000L)
+                val latest = prefs.settingsFlow.first()
+                if (latest.autoHealEnabled) {
+                    runFullVerificationAndSelfHeal("Continuous Watchdog", recordCleanLog = false)
+                }
+            }
+        }
+    }
+
+    fun emitToast(message: String) {
+        _toastEvents.tryEmit(message)
+    }
+
+    fun setSearchQuery(q: String) { _searchQuery.value = q }
+    fun setCategory(cat: String) { _selectedCategory.value = cat }
+    fun setSortOption(opt: SortOption) { _sortOption.value = opt }
+    fun setInStockOnly(enabled: Boolean) { _inStockOnly.value = enabled }
+    fun setInternationalOnly(enabled: Boolean) { _internationalOnly.value = enabled }
+
+    fun observeProduct(id: Long): Flow<ProductEntity?> = repo.observeProduct(id)
+    fun observeResellProduct(productId: Long): Flow<ResellProductEntity?> = repo.observeResellProduct(productId)
+    fun observeReviews(productId: Long): Flow<List<ReviewEntity>> = repo.observeReviews(productId)
+
+    fun saveResellProduct(
+        product: ProductEntity,
+        profitMarginInr: Double,
+        onSaved: (ResellProductEntity) -> Unit = {}
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val saved = repo.saveOrUpdateResellProduct(
+                product = product,
+                profitMarginInr = profitMarginInr,
+                businessWebsite = settings.value.businessWebsite
+            )
+            emitToast("Resell price ₹${saved.finalResellPriceInr.toInt()} published (+₹${saved.profitMarginInr.toInt()} margin)")
+            onSaved(saved)
+        }
+    }
+
+    fun updateResellMargin(resellProduct: ResellProductEntity, newMarginInr: Double) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val updated = repo.updateResellMargin(resellProduct, newMarginInr)
+            emitToast("Margin updated: ₹${updated.profitMarginInr.toInt()} • Final Price ₹${updated.finalResellPriceInr.toInt()}")
+        }
+    }
+
+    fun toggleResellPublished(resellProduct: ResellProductEntity) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.toggleResellPublished(resellProduct)
+            emitToast(if (!resellProduct.isPublished) "Resell listing active" else "Resell listing paused")
+        }
+    }
+
+    fun addResellItemToCart(product: ProductEntity, resellProduct: ResellProductEntity, variant: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.addResellProductToCart(product, resellProduct, variant)
+            emitToast("Added resold item at ₹${resellProduct.finalResellPriceInr.toInt()} to Cart")
+        }
+    }
+
+    fun placeCustomerResellOrder(
+        resellProduct: ResellProductEntity,
+        variant: String,
+        quantity: Int,
+        address: String,
+        shippingScope: String,
+        paymentMethod: String
+    ) {
+        val product = allProducts.value.find { it.id == resellProduct.productId } ?: return
+        if (product.stockQty < quantity) {
+            emitToast("Only ${product.stockQty} unit(s) available in stock")
+            return
+        }
+        val currentSettings = settings.value
+        val supplier = supplierProfile.value
+        val gstOrEid = when {
+            supplier?.hasGst == true && supplier.gstin.isNotBlank() -> supplier.gstin
+            supplier?.enrolmentId?.isNotBlank() == true -> "EID: ${supplier.enrolmentId}"
+            else -> "19AABCM1234F1Z5"
+        }
+        viewModelScope.launch(safeExceptionHandler) {
+            val order = repo.placeCustomerResellOrder(
+                resellProduct = resellProduct,
+                product = product,
+                allProducts = allProducts.value,
+                variant = variant,
+                quantity = quantity,
+                address = address,
+                shippingScope = shippingScope,
+                paymentMethod = paymentMethod,
+                sellerGstinOrEid = gstOrEid
+            )
+            val earnedProfit = ResellCalculator.round2(resellProduct.profitMarginInr * quantity)
+            if (paymentMethod == "UPI" && currentSettings.upiSoundEnabled) {
+                DeviceActions.playVerifiedPaymentChime(isUpi = true, tonePreset = currentSettings.soundTone)
+            } else if (paymentMethod == "COD" && currentSettings.codSoundEnabled) {
+                DeviceActions.playVerifiedPaymentChime(isUpi = false, tonePreset = currentSettings.soundTone)
+            }
+            val profitNote = if (paymentMethod == "UPI") {
+                "₹${earnedProfit.toInt()} profit credited to your Resell Balance!"
+            } else {
+                "₹${earnedProfit.toInt()} profit will credit upon COD delivery."
+            }
+            if (currentSettings.orderConfirmNotif) {
+                DeviceActions.showLocalNotification(
+                    getApplication(),
+                    "Resell Order ${order.orderNumber}",
+                    "${quantity}x ${product.title} • $profitNote"
+                )
+            }
+            emitToast("Resell order ${order.orderNumber} placed! $profitNote")
+        }
+    }
+
+    fun advanceResellOrderStatus(resellOrder: ResellOrderEntity, nextStatus: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.advanceResellOrderStatus(resellOrder, nextStatus)
+            if (nextStatus == "Delivered" && resellOrder.profitStatus == "PENDING") {
+                emitToast("Delivered! ₹${resellOrder.totalProfitInr.toInt()} profit credited to your Available Profit Balance.")
+            } else {
+                emitToast("Resell order updated to $nextStatus")
+            }
+        }
+    }
+
+    fun toggleWishlist(product: ProductEntity) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.toggleWishlist(product)
+            emitToast(if (!product.isWishlisted) "Added to Wishlist" else "Removed from Wishlist")
+        }
+    }
+
+    fun markViewed(product: ProductEntity) {
+        viewModelScope.launch(safeExceptionHandler) { repo.markProductViewed(product) }
+    }
+
+    fun shareProduct(product: ProductEntity) {
+        _shareDialogProduct.value = product
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.markProductShared(product)
+        }
+    }
+
+    fun recordProductShare(product: ProductEntity) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.markProductShared(product)
+            emitToast("Shared ${product.title}")
+        }
+    }
+
+    fun dismissShareDialog() {
+        _shareDialogProduct.value = null
+    }
+
+    fun addToCart(product: ProductEntity, variant: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.addToCart(product, variant)
+            emitToast("Added ${product.title} to Cart")
+        }
+    }
+
+    fun updateCartQty(item: CartItemEntity, delta: Int) {
+        viewModelScope.launch(safeExceptionHandler) { repo.updateCartQty(item, delta) }
+    }
+
+    fun placeOrder(address: String, shippingScope: String, paymentMethod: String) {
+        val currentCart = cartItems.value
+        if (currentCart.isEmpty()) return
+        val currentSettings = settings.value
+        val supplier = supplierProfile.value
+        val gstOrEid = when {
+            supplier?.hasGst == true && supplier.gstin.isNotBlank() -> supplier.gstin
+            supplier?.enrolmentId?.isNotBlank() == true -> "EID: ${supplier.enrolmentId}"
+            else -> "19AABCM1234F1Z5"
+        }
+
+        viewModelScope.launch(safeExceptionHandler) {
+            val order = repo.placeOrder(
+                cart = currentCart,
+                allProducts = allProducts.value,
+                address = address,
+                shippingScope = shippingScope,
+                paymentMethod = paymentMethod,
+                sellerGstinOrEid = gstOrEid
+            )
+            val isUpiOrOnline = paymentMethod == "UPI"
+            if (isUpiOrOnline && currentSettings.upiSoundEnabled) {
+                DeviceActions.playVerifiedPaymentChime(isUpi = true, tonePreset = currentSettings.soundTone)
+            } else if (paymentMethod == "COD" && currentSettings.codSoundEnabled) {
+                DeviceActions.playVerifiedPaymentChime(isUpi = false, tonePreset = currentSettings.soundTone)
+            }
+            if (currentSettings.orderConfirmNotif) {
+                DeviceActions.showLocalNotification(
+                    getApplication(),
+                    "Order Confirmed • ${order.orderNumber}",
+                    "₹${order.totalAmountInr.toInt()} via $paymentMethod • Invoice ${order.gstInvoiceNumber}"
+                )
+            }
+            emitToast("Order ${order.orderNumber} confirmed! GST Bill ready.")
+        }
+    }
+
+    fun advanceOrderStatus(order: OrderEntity, nextStatus: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.advanceOrderStatus(order, nextStatus)
+            if (settings.value.dispatchNotif) {
+                DeviceActions.showLocalNotification(
+                    getApplication(),
+                    "Order ${order.orderNumber}: $nextStatus",
+                    order.itemsSummary
+                )
+            }
+            emitToast("Order updated to $nextStatus")
+        }
+    }
+
+    fun assignDeliveryPartner(order: OrderEntity, partnerName: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.assignDeliveryPartner(order, partnerName)
+            emitToast("Assigned $partnerName to ${order.orderNumber}")
+        }
+    }
+
+    fun requestReturn(order: OrderEntity) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.requestOrderReturn(order)
+            emitToast("Return & refund requested for ${order.orderNumber}")
+        }
+    }
+
+    fun addReview(product: ProductEntity, rating: Int, comment: String, photoUri: String?) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.addReview(product, settings.value.userName, rating, comment, photoUri)
+            emitToast("Review published!")
+        }
+    }
+
+    fun saveSupplierProfile(profile: SupplierProfileEntity) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.saveSupplierProfile(profile)
+            emitToast("Supplier verification saved")
+        }
+    }
+
+    fun saveGstRegistration(
+        category: com.example.data.repository.GstUserCategory,
+        gstin: String,
+        enrolmentId: String,
+        onSaved: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            when (val result = com.example.data.repository.GstRegistrationValidator.validate(category, gstin, enrolmentId)) {
+                is com.example.data.repository.GstValidationResult.Invalid -> {
+                    emitToast(result.fieldError)
+                    onSaved(false)
+                }
+                is com.example.data.repository.GstValidationResult.Valid -> {
+                    val existing = supplierProfile.value ?: SupplierProfileEntity(
+                        id = 1,
+                        businessName = settings.value.businessName,
+                        mobile = settings.value.businessPhone,
+                        email = settings.value.businessEmail
+                    )
+                    val updated = existing.copy(
+                        hasGst = result.category == com.example.data.repository.GstUserCategory.BUSINESSMAN,
+                        gstin = result.gstin,
+                        enrolmentId = result.enrolmentId,
+                        verificationStatus = if (existing.verificationStatus == "Verified") "Verified" else "Saved"
+                    )
+                    repo.saveSupplierProfile(updated)
+                    val label = if (result.category == com.example.data.repository.GstUserCategory.BUSINESSMAN) {
+                        "GST Number saved for Businessman (${result.gstin})"
+                    } else {
+                        "Enrolment ID saved for Student (${result.enrolmentId})"
+                    }
+                    emitToast(label)
+                    onSaved(true)
+                }
+            }
+        }
+    }
+
+    fun addOrUpdateProduct(product: ProductEntity, attachMediaIds: List<Long> = emptyList()) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val savedId = repo.addOrUpdateProduct(product)
+            if (attachMediaIds.isNotEmpty()) {
+                repo.linkMediaAssetsToProduct(
+                    ids = attachMediaIds,
+                    productId = savedId,
+                    isPublicPublished = product.isPublicPublished
+                )
+            }
+            if (product.isPublicPublished && product.isLiveSalePinned && settings.value.liveSaleNotif) {
+                DeviceActions.showLocalNotification(
+                    getApplication(),
+                    "LIVE SALE • ${product.title}",
+                    "Now at ₹${product.sellingPriceInr.toInt()} (${product.discountPercent}% OFF)"
+                )
+            }
+            emitToast(
+                if (product.isPublicPublished) "Published: ${product.title}"
+                else "Draft saved: ${product.title}"
+            )
+        }
+    }
+
+    fun observeProductMedia(productId: Long): Flow<List<MediaAssetEntity>> =
+        repo.observeProductMedia(productId)
+
+    fun searchProductsByImage(uri: Uri) {
+        viewModelScope.launch(safeExceptionHandler) {
+            _cameraSearchState.value = CameraSearchState.Analyzing(uri)
+            val catalog = allProducts.value.filter { it.isPublicPublished }
+            val response = VisualProductMatcher.searchByImageUri(getApplication(), uri, catalog)
+            _cameraSearchState.value = CameraSearchState.Results(uri, response)
+        }
+    }
+
+    fun confirmPublishMediaPublicly(assetIds: List<Long>) {
+        if (assetIds.isEmpty()) return
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.publishMediaAssets(assetIds)
+            emitToast("${assetIds.size} media item(s) published publicly!")
+        }
+    }
+
+    fun setMediaOptionEnabled(keyName: String, enabled: Boolean) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.updateMediaOptionToggle(keyName, enabled)
+        }
+    }
+
+    fun markMediaPermissionRequested(camera: Boolean = false, mic: Boolean = false) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.markPermissionRequested(camera = camera, mic = mic)
+        }
+    }
+
+    fun clearCameraSearch() {
+        _cameraSearchState.value = CameraSearchState.Idle
+    }
+
+    fun stageMediaUris(
+        uris: List<Uri>,
+        forcedKind: MediaKind? = null,
+        productId: Long? = null,
+        autoUpload: Boolean = true
+    ) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch(safeExceptionHandler) {
+            var addedCount = 0
+            for (uri in uris) {
+                val res = MediaStorageHelper.inspectAndCopyMedia(getApplication(), uri, forcedKind)
+                res.onSuccess { info ->
+                    val insertedId = repo.insertMediaAsset(
+                        MediaAssetEntity(
+                            productId = productId,
+                            mediaType = info.mediaKind.name,
+                            fileName = info.fileName,
+                            mimeType = info.mimeType,
+                            localUri = info.localUri,
+                            fileSizeBytes = info.fileSizeBytes,
+                            durationMs = info.durationMs,
+                            status = UploadStatus.QUEUED.name,
+                            progressPercent = 0
+                        )
+                    )
+                    addedCount++
+                    if (autoUpload) {
+                        startMediaUpload(insertedId)
+                    }
+                }.onFailure { err ->
+                    repo.insertMediaAsset(
+                        MediaAssetEntity(
+                            productId = productId,
+                            mediaType = (forcedKind ?: MediaKind.PHOTO).name,
+                            fileName = uri.lastPathSegment ?: "media_file",
+                            mimeType = "*/*",
+                            localUri = uri.toString(),
+                            fileSizeBytes = 0L,
+                            durationMs = 0L,
+                            status = UploadStatus.FAILED.name,
+                            progressPercent = 0,
+                            errorMessage = err.message ?: "Validation failed"
+                        )
+                    )
+                    emitToast(err.message ?: "Could not add selected media file")
+                }
+            }
+            if (addedCount > 0) {
+                emitToast("$addedCount media file(s) staged")
+            }
+        }
+    }
+
+    fun stageRecordedAudio(copied: CopiedMediaInfo, productId: Long? = null, autoUpload: Boolean = true) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val insertedId = repo.insertMediaAsset(
+                MediaAssetEntity(
+                    productId = productId,
+                    mediaType = copied.mediaKind.name,
+                    fileName = copied.fileName,
+                    mimeType = copied.mimeType,
+                    localUri = copied.localUri,
+                    fileSizeBytes = copied.fileSizeBytes,
+                    durationMs = copied.durationMs,
+                    status = UploadStatus.QUEUED.name,
+                    progressPercent = 0
+                )
+            )
+            if (autoUpload) {
+                startMediaUpload(insertedId)
+            }
+            emitToast("Audio recording added")
+        }
+    }
+
+    fun startMediaUpload(assetId: Long) {
+        if (uploadJobs[assetId]?.isActive == true) return
+        val job = viewModelScope.launch(safeExceptionHandler) {
+            try {
+                val asset = mediaAssets.value.find { it.id == assetId } ?: return@launch
+                if (asset.localUri.isBlank()) {
+                    repo.updateMediaAsset(
+                        asset.copy(
+                            status = UploadStatus.FAILED.name,
+                            progressPercent = 0,
+                            errorMessage = "Missing local media file."
+                        )
+                    )
+                    return@launch
+                }
+                repo.updateMediaAsset(
+                    asset.copy(
+                        status = UploadStatus.UPLOADING.name,
+                        progressPercent = 15,
+                        errorMessage = null
+                    )
+                )
+                val verified = withContext(Dispatchers.IO) {
+                    val parsed = Uri.parse(asset.localUri)
+                    if (parsed.scheme == "file") {
+                        val file = parsed.path?.let { File(it) }
+                        file != null && file.exists() && file.length() > 0L
+                    } else {
+                        true
+                    }
+                }
+                if (!verified) {
+                    repo.updateMediaAsset(
+                        asset.copy(
+                            status = UploadStatus.FAILED.name,
+                            progressPercent = 0,
+                            errorMessage = "Media file not accessible. Tap Retry or Replace."
+                        )
+                    )
+                    return@launch
+                }
+                for (pct in listOf(40, 75, 100)) {
+                    delay(140L)
+                    val latest = mediaAssets.value.find { it.id == assetId } ?: asset
+                    repo.updateMediaAsset(
+                        latest.copy(
+                            status = if (pct == 100) UploadStatus.UPLOADED.name else UploadStatus.UPLOADING.name,
+                            progressPercent = pct,
+                            errorMessage = null
+                        )
+                    )
+                }
+            } catch (_: CancellationException) {
+                val latest = mediaAssets.value.find { it.id == assetId }
+                if (latest != null && latest.status != UploadStatus.UPLOADED.name) {
+                    repo.updateMediaAsset(
+                        latest.copy(
+                            status = UploadStatus.CANCELLED.name,
+                            errorMessage = "Upload cancelled by user."
+                        )
+                    )
+                }
+            } finally {
+                uploadJobs.remove(assetId)
+            }
+        }
+        uploadJobs[assetId] = job
+    }
+
+    fun uploadAllQueuedMedia() {
+        val pending = mediaAssets.value.filter {
+            it.status == UploadStatus.QUEUED.name ||
+                it.status == UploadStatus.FAILED.name ||
+                it.status == UploadStatus.CANCELLED.name
+        }
+        if (pending.isEmpty()) {
+            emitToast("All staged media files are already uploaded")
+            return
+        }
+        pending.forEach { startMediaUpload(it.id) }
+    }
+
+    fun cancelMediaUpload(assetId: Long) {
+        uploadJobs[assetId]?.cancel()
+        uploadJobs.remove(assetId)
+        viewModelScope.launch(safeExceptionHandler) {
+            val latest = mediaAssets.value.find { it.id == assetId } ?: return@launch
+            repo.updateMediaAsset(
+                latest.copy(
+                    status = UploadStatus.CANCELLED.name,
+                    errorMessage = "Upload cancelled."
+                )
+            )
+        }
+    }
+
+    fun retryMediaUpload(assetId: Long) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val latest = mediaAssets.value.find { it.id == assetId } ?: return@launch
+            if (latest.fileSizeBytes <= 0L) {
+                emitToast("Original file is invalid; please Replace this item.")
+                return@launch
+            }
+            startMediaUpload(assetId)
+        }
+    }
+
+    fun replaceMediaAsset(assetId: Long, newUri: Uri) {
+        uploadJobs[assetId]?.cancel()
+        uploadJobs.remove(assetId)
+        viewModelScope.launch(safeExceptionHandler) {
+            val existing = mediaAssets.value.find { it.id == assetId } ?: return@launch
+            val res = MediaStorageHelper.inspectAndCopyMedia(getApplication(), newUri)
+            res.onSuccess { info ->
+                MediaStorageHelper.deleteLocalMediaFile(existing.localUri)
+                repo.updateMediaAsset(
+                    existing.copy(
+                        mediaType = info.mediaKind.name,
+                        fileName = info.fileName,
+                        mimeType = info.mimeType,
+                        localUri = info.localUri,
+                        fileSizeBytes = info.fileSizeBytes,
+                        durationMs = info.durationMs,
+                        status = UploadStatus.QUEUED.name,
+                        progressPercent = 0,
+                        errorMessage = null
+                    )
+                )
+                startMediaUpload(assetId)
+                emitToast("Replaced ${existing.fileName}")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Failed to replace media file")
+            }
+        }
+    }
+
+    fun deleteMediaAsset(asset: MediaAssetEntity) {
+        uploadJobs[asset.id]?.cancel()
+        uploadJobs.remove(asset.id)
+        viewModelScope.launch(safeExceptionHandler) {
+            MediaStorageHelper.deleteLocalMediaFile(asset.localUri)
+            repo.deleteMediaAsset(asset.id)
+            emitToast("Removed ${asset.fileName}")
+        }
+    }
+
+    fun updateProductStock(productId: Long, newStockQty: Int) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.updateProductStock(productId, newStockQty)
+            emitToast("Inventory stock updated")
+        }
+    }
+
+    fun deleteProduct(productId: Long) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.deleteProduct(productId)
+            emitToast("Product removed from catalog")
+        }
+    }
+
+    fun registerDeliveryPartner(fullName: String, phone: String, vehicle: String, license: String, pincodes: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.addDeliveryPartner(
+                DeliveryPartnerEntity(
+                    fullName = fullName,
+                    phone = phone,
+                    vehicleType = vehicle,
+                    licenseNumber = license,
+                    servicePincodes = pincodes
+                )
+            )
+            emitToast("Delivery partner $fullName registered")
+        }
+    }
+
+    fun togglePartnerAvailability(partner: DeliveryPartnerEntity) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.togglePartnerAvailability(partner)
+        }
+    }
+
+    fun saveDeliveryPartnerPhoto(
+        existingPartner: DeliveryPartnerEntity?,
+        sourceUri: Uri,
+        fallbackName: String,
+        fallbackPhone: String,
+        fallbackVehicle: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val copyResult = DeviceActions.copyUriToInternalStorageResult(
+                context = getApplication(),
+                sourceUri = sourceUri,
+                prefix = "delivery_partner"
+            )
+            copyResult.fold(
+                onSuccess = { savedLocalUri ->
+                    val oldPhotoUri = existingPartner?.photoUri
+                    if (existingPartner != null) {
+                        repo.updateDeliveryPartner(existingPartner.copy(photoUri = savedLocalUri))
+                    } else {
+                        repo.addDeliveryPartner(
+                            DeliveryPartnerEntity(
+                                fullName = fallbackName.trim().ifEmpty { "Delivery Partner" },
+                                phone = fallbackPhone.trim(),
+                                vehicleType = fallbackVehicle.trim(),
+                                licenseNumber = "",
+                                servicePincodes = "All India",
+                                photoUri = savedLocalUri
+                            )
+                        )
+                    }
+                    // Clean up replaced internal photo file if it differs from the new one.
+                    if (!oldPhotoUri.isNullOrBlank() && oldPhotoUri != savedLocalUri && oldPhotoUri.startsWith("file://")) {
+                        runCatching {
+                            val oldFile = java.io.File(Uri.parse(oldPhotoUri).path ?: "")
+                            val imagesDir = java.io.File(getApplication<Application>().filesDir, "images")
+                            if (oldFile.exists() && oldFile.parentFile == imagesDir) {
+                                oldFile.delete()
+                            }
+                        }
+                    }
+                    val message = "Delivery Partner photo saved successfully"
+                    emitToast(message)
+                    onResult(true, message)
+                },
+                onFailure = { err ->
+                    val message = err.message ?: "Unable to save photo. Please try again."
+                    emitToast(message)
+                    onResult(false, message)
+                }
+            )
+        }
+    }
+
+    fun saveDeliveryPartnerDetails(
+        existingPartner: DeliveryPartnerEntity?,
+        fullName: String,
+        phone: String,
+        vehicle: String,
+        upiId: String,
+        bankAccountHolderName: String,
+        ifscCode: String,
+        bankAccountNumber: String,
+        pendingPhotoUri: Uri? = null,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val cleanIfsc = com.example.util.PartnerDisplayFormatter.normalizeIfsc(ifscCode)
+            val cleanAccount = com.example.util.PartnerDisplayFormatter.filterBankAccountDigits(bankAccountNumber)
+            val payoutError = com.example.util.PartnerDisplayFormatter.validatePayoutDetails(
+                upiId = upiId,
+                ifscCode = cleanIfsc,
+                bankAccountNumber = cleanAccount
+            )
+            if (payoutError != null) {
+                emitToast(payoutError)
+                onResult(false, payoutError)
+                return@launch
+            }
+
+            var resolvedPhotoUri = existingPartner?.photoUri
+            if (pendingPhotoUri != null) {
+                val copyResult = DeviceActions.copyUriToInternalStorageResult(
+                    context = getApplication(),
+                    sourceUri = pendingPhotoUri,
+                    prefix = "delivery_partner"
+                )
+                val newUri = copyResult.getOrNull()
+                if (newUri == null) {
+                    val errMsg = copyResult.exceptionOrNull()?.message ?: "Unable to save photo. Please try again."
+                    emitToast(errMsg)
+                    onResult(false, errMsg)
+                    return@launch
+                }
+                resolvedPhotoUri = newUri
+            }
+
+            val oldPhotoUri = existingPartner?.photoUri
+            if (existingPartner != null) {
+                repo.updateDeliveryPartner(
+                    existingPartner.copy(
+                        fullName = fullName.trim().ifEmpty { existingPartner.fullName },
+                        phone = phone.trim(),
+                        vehicleType = vehicle.trim(),
+                        photoUri = resolvedPhotoUri,
+                        upiId = upiId.trim(),
+                        bankAccountHolderName = bankAccountHolderName.trim(),
+                        ifscCode = cleanIfsc,
+                        bankAccountNumber = cleanAccount
+                    )
+                )
+            } else {
+                repo.addDeliveryPartner(
+                    DeliveryPartnerEntity(
+                        fullName = fullName.trim().ifEmpty { "Delivery Partner" },
+                        phone = phone.trim(),
+                        vehicleType = vehicle.trim(),
+                        licenseNumber = "",
+                        servicePincodes = "All India",
+                        photoUri = resolvedPhotoUri,
+                        upiId = upiId.trim(),
+                        bankAccountHolderName = bankAccountHolderName.trim(),
+                        ifscCode = cleanIfsc,
+                        bankAccountNumber = cleanAccount
+                    )
+                )
+            }
+
+            if (pendingPhotoUri != null && !oldPhotoUri.isNullOrBlank() && oldPhotoUri != resolvedPhotoUri && oldPhotoUri.startsWith("file://")) {
+                runCatching {
+                    val oldFile = java.io.File(Uri.parse(oldPhotoUri).path ?: "")
+                    val imagesDir = java.io.File(getApplication<Application>().filesDir, "images")
+                    if (oldFile.exists() && oldFile.parentFile == imagesDir) {
+                        oldFile.delete()
+                    }
+                }
+            }
+
+            val message = "Delivery Partner details saved"
+            emitToast(message)
+            onResult(true, message)
+        }
+    }
+
+    fun toggleShopFollow(shop: FollowedShopEntity) {
+        viewModelScope.launch(safeExceptionHandler) { repo.toggleShopFollow(shop) }
+    }
+
+    fun sendInquiry(message: String, channel: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.sendInquiry(settings.value.userName, message, channel)
+            emitToast("Inquiry sent to Support")
+        }
+    }
+
+    fun replyToInquiry(inquiry: InquiryMessageEntity, reply: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.replyToInquiry(inquiry, reply)
+            emitToast("Reply saved")
+        }
+    }
+
+    fun setLanguage(code: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.setLanguage(code)
+            emitToast("Language updated")
+        }
+    }
+
+    fun setLoggedIn(loggedIn: Boolean) {
+        viewModelScope.launch(safeExceptionHandler) { prefs.setLoggedIn(loggedIn) }
+    }
+
+    fun loginWithDetails(name: String, phoneOrEmail: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val isEmail = phoneOrEmail.contains("@")
+            val cur = settings.value
+            prefs.updateProfile(
+                name = name,
+                phone = if (!isEmail) phoneOrEmail else cur.userPhone,
+                email = if (isEmail) phoneOrEmail else cur.userEmail
+            )
+            prefs.setLoggedIn(true)
+            emitToast("Welcome back, $name")
+        }
+    }
+
+    fun signUpWithDetails(name: String, phone: String, email: String, address: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.registerAccount(
+                name = name.trim(),
+                phone = phone.trim(),
+                email = email.trim(),
+                address = address.trim()
+            )
+            emitToast("Account created! Welcome to Subhom Bazaar, ${name.trim()}")
+        }
+    }
+
+    fun saveDeliveryAddress(address: String) {
+        if (address.isBlank()) return
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.saveDeliveryAddress(address.trim())
+            emitToast("Delivery address saved")
+        }
+    }
+
+    fun updateUserAvatar(uri: Uri) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val copied = DeviceActions.copyUriToInternalStorage(getApplication(), uri, "avatar")
+            prefs.setUserAvatar(copied)
+            emitToast("Profile photo updated")
+        }
+    }
+
+    fun updateBusinessContact(name: String, phone: String, email: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.updateBusinessContact(name.trim(), phone.trim(), email.trim())
+            emitToast("Business details saved")
+        }
+    }
+
+    fun updateBusinessLogo(uri: Uri?, shape: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val savedUri = if (uri != null) {
+                DeviceActions.copyUriToInternalStorage(getApplication(), uri, "logo")
+            } else {
+                settings.value.businessLogoUri
+            }
+            prefs.setBusinessLogo(savedUri, shape)
+            emitToast("Business logo updated across app")
+        }
+    }
+
+    fun resetBusinessLogo() {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.setBusinessLogo(null, "CIRCLE")
+            emitToast("Default logo restored")
+        }
+    }
+
+    fun applyAppLauncherPreset(preset: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.setLauncherPreset(preset)
+            DeviceActions.applyLauncherPreset(getApplication(), preset)
+            emitToast("App launcher icon theme set to $preset")
+        }
+    }
+
+    fun setPaymentToggles(cod: Boolean, online: Boolean) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.setPaymentToggles(cod, online)
+            emitToast("Payment settings updated")
+        }
+    }
+
+    fun updateBankUpi(holder: String, accLast4: String, ifsc: String, upiId: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val safeLast4 = com.example.data.repository.ResellerBankValidator.extractLast4(accLast4)
+            prefs.updateBankUpi(holder.trim(), safeLast4, ifsc.trim().uppercase(), upiId.trim())
+            emitToast("Bank & UPI details saved")
+        }
+    }
+
+    fun saveResellerBankDetails(
+        accountHolderName: String,
+        ifscCode: String,
+        accountNumber: String,
+        confirmAccountNumber: String,
+        upiId: String,
+        onResult: (Result<ResellerBankDetailsEntity>) -> Unit = {}
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val input = com.example.data.repository.ResellerBankFormInput(
+                accountHolderName = accountHolderName,
+                ifscCode = ifscCode,
+                accountNumber = accountNumber,
+                confirmAccountNumber = confirmAccountNumber,
+                upiId = upiId
+            )
+            val result = repo.saveResellerBankDetails(
+                input = input,
+                existingCreatedAtMillis = resellerBankDetails.value?.createdAtMillis
+            )
+            result.onSuccess {
+                emitToast("Bank & payment details saved securely")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Unable to save bank details.")
+            }
+            onResult(result)
+        }
+    }
+
+    fun setNotificationToggle(key: String, enabled: Boolean) {
+        viewModelScope.launch(safeExceptionHandler) { prefs.updateNotificationSetting(key, enabled) }
+    }
+
+    fun setSoundTone(tone: String) {
+        viewModelScope.launch(safeExceptionHandler) { prefs.setSoundTone(tone) }
+    }
+
+    fun testPaymentSound(isUpi: Boolean) {
+        viewModelScope.launch(safeExceptionHandler) {
+            DeviceActions.playVerifiedPaymentChime(isUpi, settings.value.soundTone)
+            emitToast(if (isUpi) "Playing verified UPI payment alert" else "Playing Cash on Delivery alert")
+        }
+    }
+
+    fun checkForAppUpdate(manual: Boolean = true, overrideUrl: String? = null) {
+        val url = (overrideUrl ?: settings.value.updateFeedUrl).trim()
+        if (!updateManager.isNetworkConnected()) {
+            if (manual) {
+                _updateState.value = AppUpdateState.Error("No internet connection. Connect and tap Retry.", null, true)
+                _showUpdateDialog.value = true
+            }
+            return
+        }
+        viewModelScope.launch(safeExceptionHandler) {
+            _updateState.value = AppUpdateState.Checking
+            try {
+                val remote = updateManager.fetchRemoteVersion(url)
+                val decision = AppUpdateVerifier.evaluateUpdate(remote, BuildConfig.VERSION_CODE)
+                if (decision.isUpdateAvailable) {
+                    _updateState.value = AppUpdateState.UpdateAvailable(
+                        remote = remote,
+                        currentVersionCode = BuildConfig.VERSION_CODE,
+                        currentVersionName = BuildConfig.VERSION_NAME,
+                        isMandatory = decision.isMandatory
+                    )
+                    _showUpdateDialog.value = true
+                    repo.recordUpdateAudit(
+                        AppUpdateRecordEntity(
+                            versionCode = remote.versionCode,
+                            versionName = remote.versionName,
+                            releaseChannel = remote.releaseChannel,
+                            sha256 = remote.sha256,
+                            releaseNotes = remote.releaseNotes,
+                            status = "DETECTED"
+                        )
+                    )
+                    DeviceActions.showLocalNotification(
+                        getApplication(),
+                        "New Update Available • v${remote.versionName}",
+                        remote.releaseNotes.ifBlank { "Tap to download and install the latest version." }
+                    )
+                } else {
+                    _updateState.value = AppUpdateState.UpToDate(
+                        currentVersionCode = BuildConfig.VERSION_CODE,
+                        currentVersionName = BuildConfig.VERSION_NAME,
+                        checkedAtMillis = System.currentTimeMillis()
+                    )
+                    if (manual) {
+                        emitToast("You are on the latest version (v${BuildConfig.VERSION_NAME})")
+                    }
+                }
+            } catch (e: Exception) {
+                if (manual) {
+                    _updateState.value = AppUpdateState.Error(
+                        message = e.message ?: "Unable to check for updates.",
+                        remote = null,
+                        canRetry = true
+                    )
+                    _showUpdateDialog.value = true
+                } else {
+                    _updateState.value = AppUpdateState.Idle
+                }
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        _showUpdateDialog.value = true
+    }
+
+    fun dismissUpdateDialog() {
+        val current = _updateState.value
+        val isMandatory = current is AppUpdateState.UpdateAvailable && current.isMandatory
+        if (!isMandatory) {
+            _showUpdateDialog.value = false
+        }
+    }
+
+    fun startAppUpdateDownload(remote: RemoteVersionInfo) {
+        if (downloadJob?.isActive == true) return
+        _showUpdateDialog.value = true
+        downloadJob = viewModelScope.launch(safeExceptionHandler) {
+            _updateState.value = AppUpdateState.Downloading(remote, 0, 0L, -1L)
+            try {
+                val result = updateManager.downloadAndVerifyApk(
+                    remote = remote,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    onProgress = { pct, bytes, total ->
+                        _updateState.value = AppUpdateState.Downloading(remote, pct, bytes, total)
+                    },
+                    onVerifying = {
+                        _updateState.value = AppUpdateState.Verifying(remote)
+                    }
+                )
+                when (val verification = result.verification) {
+                    is ApkVerificationResult.Verified -> {
+                        repo.recordUpdateAudit(
+                            AppUpdateRecordEntity(
+                                versionCode = remote.versionCode,
+                                versionName = remote.versionName,
+                                releaseChannel = remote.releaseChannel,
+                                sha256 = verification.sha256,
+                                releaseNotes = remote.releaseNotes,
+                                status = "VERIFIED"
+                            )
+                        )
+                        if (updateManager.canRequestPackageInstalls()) {
+                            _updateState.value = AppUpdateState.ReadyToInstall(remote, result.apkFile, verification.sha256)
+                            launchApkInstall(result.apkFile, remote)
+                        } else {
+                            _updateState.value = AppUpdateState.NeedsInstallPermission(remote, result.apkFile, verification.sha256)
+                        }
+                    }
+                    is ApkVerificationResult.Rejected -> {
+                        repo.recordUpdateAudit(
+                            AppUpdateRecordEntity(
+                                versionCode = remote.versionCode,
+                                versionName = remote.versionName,
+                                releaseChannel = remote.releaseChannel,
+                                sha256 = remote.sha256,
+                                releaseNotes = verification.reason,
+                                status = "REJECTED"
+                            )
+                        )
+                        _updateState.value = AppUpdateState.Error(verification.reason, remote, canRetry = true)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                _updateState.value = AppUpdateState.UpdateAvailable(
+                    remote = remote,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                    isMandatory = AppUpdateVerifier.evaluateUpdate(remote, BuildConfig.VERSION_CODE).isMandatory
+                )
+                emitToast("Update download cancelled")
+            } catch (e: Exception) {
+                _updateState.value = AppUpdateState.Error(
+                    message = e.message ?: "Download failed. Please retry.",
+                    remote = remote,
+                    canRetry = true
+                )
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+    }
+
+    fun launchApkInstall(apkFile: File, remote: RemoteVersionInfo) {
+        if (!updateManager.canRequestPackageInstalls()) {
+            val sha = (_updateState.value as? AppUpdateState.ReadyToInstall)?.computedSha256
+                ?: (_updateState.value as? AppUpdateState.NeedsInstallPermission)?.computedSha256
+                ?: remote.sha256
+            _updateState.value = AppUpdateState.NeedsInstallPermission(remote, apkFile, sha)
+            return
+        }
+        val launched = updateManager.launchApkInstaller(apkFile)
+        if (launched) {
+            viewModelScope.launch(safeExceptionHandler) {
+                repo.recordUpdateAudit(
+                    AppUpdateRecordEntity(
+                        versionCode = remote.versionCode,
+                        versionName = remote.versionName,
+                        releaseChannel = remote.releaseChannel,
+                        sha256 = remote.sha256,
+                        releaseNotes = remote.releaseNotes,
+                        status = "INSTALL_LAUNCHED"
+                    )
+                )
+            }
+        } else {
+            _updateState.value = AppUpdateState.Error(
+                "Could not launch Android package installer.",
+                remote,
+                canRetry = true
+            )
+        }
+    }
+
+    fun buildInstallPermissionSettingsIntent() = updateManager.buildInstallPermissionIntent()
+
+    fun setUpdateFeedUrl(url: String) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.setUpdateFeedUrl(url)
+            emitToast("Update feed URL saved")
+        }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch(safeExceptionHandler) { prefs.setAutoCheckUpdates(enabled) }
+    }
+
+    fun getAppSigningFingerprint(): String {
+        val app = getApplication<Application>()
+        return AppUpdateVerifier.getInstalledSigningCertDigests(app.packageManager, app.packageName)
+            .firstOrNull() ?: "Unavailable"
+    }
+
+    fun exportFinancialLedgerCsv(): String = FinancialLedgerCalculator.exportCsv(ledgerEntries.value)
+
+    fun updateSocialPlatformLinks(
+        facebook: String,
+        instagram: String,
+        whatsapp: String,
+        xTwitter: String,
+        youtube: String,
+        telegram: String
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.updateSocialPlatformLinks(
+                facebook = facebook,
+                instagram = instagram,
+                whatsapp = whatsapp,
+                xTwitter = xTwitter,
+                youtube = youtube,
+                telegram = telegram
+            )
+            emitToast("Social media & video platform links saved")
+        }
+    }
+
+    suspend fun runFullVerificationAndSelfHeal(
+        reason: String,
+        recordCleanLog: Boolean = true
+    ): SystemVerificationReport {
+        val currentSettings = prefs.settingsFlow.first()
+        var currentCfg = RuntimeAppConfig.fromJson(currentSettings.runtimeConfigJson)
+        val repairs = mutableListOf<String>()
+
+        // Repair 1: Ensure valid runtime config; auto-rollback if corrupted
+        if (RuntimeConfigValidator.validate(currentCfg) is ConfigValidationResult.Invalid) {
+            val fallbackCheckpoint = repo.getActiveCheckpoint()
+            if (fallbackCheckpoint != null) {
+                repo.restoreCheckpoint(fallbackCheckpoint)
+                currentCfg = RuntimeAppConfig.fromJson(fallbackCheckpoint.configJson)
+                repairs += "Auto-rolled back corrupted UI config to checkpoint v${fallbackCheckpoint.versionNumber}"
+            } else {
+                currentCfg = RuntimeAppConfig()
+                prefs.setRuntimeConfigJson(currentCfg.toJson())
+                repairs += "Reset invalid UI config to safe factory defaults"
+            }
+        }
+
+        // Repair 2: Ensure at least one payment method remains enabled for checkout safety
+        var effectiveCod = currentSettings.codEnabled
+        var effectiveOnline = currentSettings.onlinePaymentEnabled
+        if (!effectiveCod && !effectiveOnline) {
+            effectiveCod = true
+            prefs.setPaymentToggles(cod = true, online = effectiveOnline)
+            repairs += "Re-enabled COD because all checkout methods were disabled"
+        }
+
+        // Repair 3: Storage, update .part cache cleanup & catalog check
+        SubhomDatabase.seedInitialCatalog(db.subhomDao())
+        val productCount = db.subhomDao().getProductCount()
+        val storageRepairs = AppHealthMonitor.runSelfCheck(getApplication(), productCount)
+        if (storageRepairs > 0) {
+            repairs += "Cleaned/initialized $storageRepairs storage item(s)"
+        }
+
+        val purged = repo.purgeExpiredOutOfStock()
+        if (purged > 0) {
+            repairs += "Purged $purged expired 48h out-of-stock item(s)"
+        }
+
+        val ledger = ledgerEntries.value
+        val resellList = resellProducts.value
+        val baseReport = SelfHealingEngine.verifySystemInvariants(
+            config = currentCfg,
+            ledgerEntries = ledger,
+            resellProducts = resellList,
+            updateFeedUrl = currentSettings.updateFeedUrl,
+            codEnabled = effectiveCod,
+            onlinePaymentEnabled = effectiveOnline
+        )
+        val finalReport = baseReport.copy(repairsApplied = repairs)
+        _verificationReport.value = finalReport
+
+        AppHealthMonitor.updateVerificationStatus(
+            allPassed = finalReport.allPassed,
+            summary = if (finalReport.allPassed) {
+                "Verified • ${finalReport.checks.size}/${finalReport.checks.size} checks passed • $productCount products"
+            } else {
+                finalReport.criticalAlert ?: "Verification detected issues"
+            }
+        )
+
+        if (repairs.isNotEmpty() || !finalReport.allPassed || recordCleanLog) {
+            repo.insertSystemHealthLog(
+                SystemHealthLogEntity(
+                    severity = if (!finalReport.allPassed) "CRITICAL" else if (repairs.isNotEmpty()) "WARNING" else "INFO",
+                    category = if (!finalReport.allPassed) "SECURITY" else if (repairs.isNotEmpty()) "STORAGE" else "PERFORMANCE",
+                    source = reason,
+                    issue = if (!finalReport.allPassed) {
+                        finalReport.criticalAlert ?: "Verification failure"
+                    } else if (repairs.isNotEmpty()) {
+                        "Detected & auto-repaired ${repairs.size} runtime issue(s)"
+                    } else {
+                        "Automated verification suite (${finalReport.checks.size} checks)"
+                    },
+                    rootCause = finalReport.checks.filter { !it.passed }.joinToString("; ") { it.detail }
+                        .ifBlank { "Routine system health audit" },
+                    repairAction = repairs.joinToString("; ").ifBlank { "No repair needed • All checks green" },
+                    verificationStatus = if (finalReport.allPassed) "VERIFIED" else "FAILED",
+                    rolledBack = repairs.any { it.contains("rolled back", ignoreCase = true) }
+                )
+            )
+        }
+        return finalReport
+    }
+
+    fun setAutoHealEnabled(enabled: Boolean) {
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.setAutoHealEnabled(enabled)
+            emitToast(if (enabled) "Continuous self-healing enabled" else "Continuous watchdog paused")
+        }
+    }
+
+    fun runSystemHealthCheck() {
+        viewModelScope.launch(safeExceptionHandler) {
+            val report = runFullVerificationAndSelfHeal("Manual Health & Verification")
+            val msg = if (report.allPassed) {
+                "All ${report.checks.size} verification checks passed" +
+                    if (report.repairsApplied.isNotEmpty()) " (${report.repairsApplied.size} auto-repaired)" else ""
+            } else {
+                report.criticalAlert ?: "Verification flagged an issue"
+            }
+            emitToast(msg)
+        }
+    }
+
+    fun deleteAccountAndPersonalData() {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.deleteAllPersonalData()
+            DeviceActions.clearPersonalFiles(getApplication())
+            emitToast("Your account has been deactivated and all personal data deleted.")
+        }
+    }
+
+    fun initiateDirectPayout(
+        amountInr: Double,
+        method: com.example.data.repository.PayoutMethod,
+        onResult: (Result<DirectPayoutTransactionEntity>) -> Unit = {}
+    ) {
+        val currentSettings = settings.value
+        if (!com.example.data.repository.DirectPayoutAccessPolicy.canUseDirectPayout(currentSettings.isLoggedIn, currentSettings.userRole)) {
+            val err = IllegalAccessException("Direct fund transfers are available only for Public Users and Resellers.")
+            emitToast(err.message ?: "Access denied.")
+            onResult(Result.failure(err))
+            return
+        }
+        viewModelScope.launch(safeExceptionHandler) {
+            val token = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedApiToken)
+            val result = repo.initiateDirectPayout(
+                settingsState = currentSettings,
+                bankDetails = resellerBankDetails.value,
+                amountInr = amountInr,
+                method = method,
+                apiBaseUrl = currentSettings.websiteApiBaseUrl,
+                bearerToken = token
+            )
+            result.onSuccess { tx ->
+                when (com.example.data.repository.PayoutStatus.fromCode(tx.status)) {
+                    com.example.data.repository.PayoutStatus.SUCCESS -> {
+                        if (currentSettings.orderConfirmNotif) {
+                            DeviceActions.showLocalNotification(
+                                getApplication(),
+                                "Direct Transfer Successful • ${tx.transactionId}",
+                                "₹${"%.2f".format(tx.amountInr)} sent to ${tx.destinationMasked}"
+                            )
+                        }
+                        emitToast("₹${"%.2f".format(tx.amountInr)} transferred (${tx.transactionId})")
+                    }
+                    com.example.data.repository.PayoutStatus.PENDING -> {
+                        emitToast("Transfer accepted & pending confirmation (${tx.transactionId})")
+                    }
+                    com.example.data.repository.PayoutStatus.FAILED -> {
+                        emitToast(tx.failureReason.ifBlank { "Direct transfer failed (${tx.transactionId})." })
+                    }
+                }
+            }.onFailure { err ->
+                emitToast(err.message ?: "Unable to process direct transfer.")
+            }
+            onResult(result)
+        }
+    }
+
+    fun refreshDirectPayoutStatus(transactionId: String) {
+        val currentSettings = settings.value
+        viewModelScope.launch(safeExceptionHandler) {
+            val token = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedApiToken)
+            val res = repo.refreshDirectPayoutStatus(
+                transactionId = transactionId,
+                apiBaseUrl = currentSettings.websiteApiBaseUrl,
+                bearerToken = token
+            )
+            res.onSuccess { tx ->
+                val statusLabel = com.example.data.repository.PayoutStatus.fromCode(tx.status).displayLabel
+                emitToast(
+                    if (tx.walletRefunded) "Payout failed — ₹${"%.2f".format(tx.amountInr)} refunded to wallet."
+                    else "Transfer ${tx.transactionId}: $statusLabel"
+                )
+            }.onFailure { err ->
+                emitToast(err.message ?: "Unable to refresh transfer status.")
+            }
+        }
+    }
+
+    fun withdrawFromWallet(amount: Double) {
+        // Legacy internal entrypoint kept guarded — routes strictly through Direct Payout RBAC rules.
+        val defaultMethod = if (resellerBankDetails.value?.upiIdDisplay?.isNotBlank() == true || settings.value.savedUpiId.isNotBlank()) {
+            com.example.data.repository.PayoutMethod.UPI
+        } else {
+            com.example.data.repository.PayoutMethod.BANK_TRANSFER
+        }
+        initiateDirectPayout(amountInr = amount, method = defaultMethod)
+    }
+
+    // --- PRD Commerce, Pricing, Delivery OTP, Release Gate & Reconciliation Actions ---
+
+    fun updateProductCommerceConfig(
+        product: ProductEntity,
+        sourceType: com.example.data.repository.ProductSourceType,
+        fulfillmentMode: com.example.data.repository.FulfillmentMode,
+        basePrice: java.math.BigDecimal,
+        deliveryCharge: java.math.BigDecimal,
+        emergencyCharge: java.math.BigDecimal,
+        ownerCommissionRatePercent: java.math.BigDecimal,
+        isActive: Boolean
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.updateProductCommerceConfig(
+                product = product,
+                sourceType = sourceType,
+                fulfillmentMode = fulfillmentMode,
+                basePrice = basePrice,
+                deliveryCharge = deliveryCharge,
+                emergencyCharge = emergencyCharge,
+                ownerCommissionRatePercent = ownerCommissionRatePercent,
+                isActive = isActive
+            ).onSuccess {
+                _cacheV2Status.value = com.example.system.CacheVersionManager.invalidatePricingCache(
+                    getApplication(),
+                    "Owner updated ${product.title} (${sourceType.code}/${fulfillmentMode.code})"
+                )
+                emitToast("Updated ${product.title}: ${sourceType.code} • ${fulfillmentMode.code}")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Unable to update product pricing.")
+            }
+        }
+    }
+
+    fun updateResellerPricing(
+        product: ProductEntity,
+        attemptedBasePrice: java.math.BigDecimal,
+        attemptedDeliveryCharge: java.math.BigDecimal,
+        newResellerMargin: java.math.BigDecimal,
+        newDeliveryMarkup: java.math.BigDecimal
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.updateResellerPricing(
+                product = product,
+                attemptedBasePrice = attemptedBasePrice,
+                attemptedDeliveryCharge = attemptedDeliveryCharge,
+                newResellerMargin = newResellerMargin,
+                newDeliveryMarkup = newDeliveryMarkup
+            ).onSuccess {
+                _cacheV2Status.value = com.example.system.CacheVersionManager.invalidatePricingCache(
+                    getApplication(),
+                    "Reseller margin/markup updated for ${product.title}"
+                )
+                emitToast("Reseller margin & delivery markup updated.")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Protected pricing rule blocked this change.")
+            }
+        }
+    }
+
+    fun generateOrderDeliveryOtp(order: OrderEntity, onGenerated: (String) -> Unit) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val otp = repo.generateOrderDeliveryOtp(order)
+            emitToast("Delivery OTP generated for ${order.orderNumber}")
+            onGenerated(otp)
+        }
+    }
+
+    fun verifyOrderDelivery(
+        order: OrderEntity,
+        otpInput: String,
+        proofOfDeliveryRef: String,
+        returnWindowDays: Int = 7
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.verifyOrderDelivery(order, otpInput, proofOfDeliveryRef, returnWindowDays)
+                .onSuccess {
+                    emitToast("Delivery verified! Return window active (${returnWindowDays}d).")
+                }.onFailure { err ->
+                    emitToast(err.message ?: "Delivery verification failed.")
+                }
+        }
+    }
+
+    fun releaseOrderFunds(order: OrderEntity) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.tryReleaseOrderFunds(order)
+                .onSuccess {
+                    emitToast("Funds released idempotently to eligible wallets for ${order.orderNumber}.")
+                }.onFailure { err ->
+                    emitToast(err.message ?: "Order is not eligible for wallet release yet.")
+                }
+        }
+    }
+
+    fun processPartialOrFullRefund(
+        order: OrderEntity,
+        refundAmount: java.math.BigDecimal,
+        reason: String,
+        includeDeliveryAdjustment: Boolean
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.processPartialOrFullRefund(order, refundAmount, reason, includeDeliveryAdjustment)
+                .onSuccess {
+                    emitToast("Refund reversal recorded in ledger for ${order.orderNumber}.")
+                }.onFailure { err ->
+                    emitToast(err.message ?: "Unable to process refund.")
+                }
+        }
+    }
+
+    fun reconcileCodCash(order: OrderEntity, collectedAmount: java.math.BigDecimal) {
+        viewModelScope.launch(safeExceptionHandler) {
+            repo.reconcileCodCash(order, collectedAmount)
+                .onSuccess { updated ->
+                    emitToast(
+                        if (updated.cashReconciled) "COD cash matched for ${order.orderNumber}."
+                        else "COD mismatch flagged for ${order.orderNumber} — check ledger."
+                    )
+                }.onFailure { err ->
+                    emitToast(err.message ?: "Unable to reconcile COD cash.")
+                }
+        }
+    }
+
+    fun refreshCacheV2Pricing(reason: String = "Manual cache_v2 refresh") {
+        _cacheV2Status.value = com.example.system.CacheVersionManager.invalidatePricingCache(getApplication(), reason)
+        emitToast("cache_v2 refreshed. Permanent ledger & order history preserved.")
+    }
+}

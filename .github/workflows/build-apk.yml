@@ -1,0 +1,173 @@
+name: Build & Verify Android APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish APK to GitHub Release"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Release tag name (e.g., v1.0.1)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Test, Build & Verify APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle with Dependency Caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure .env.example exists for Secrets Gradle Plugin
+        run: |
+          if [ ! -f .env.example ]; then
+            echo "GEMINI_API_KEY=your_api_key_here" > .env.example
+          fi
+
+      - name: Automatically Increment Version & Build Number
+        id: auto_version
+        run: |
+          chmod +x scripts/bump_version_code.sh
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            bash scripts/bump_version_code.sh --min-code "${{ github.run_number }}" --version-name "$TAG_VER"
+          else
+            bash scripts/bump_version_code.sh --bump-patch --min-code "${{ github.run_number }}"
+          fi
+          FINAL_CODE=$(sed -nE 's/^versionCode=([0-9]+).*/\1/p' version.properties | head -n 1)
+          FINAL_NAME=$(sed -nE 's/^versionName=(.+)$/\1/p' version.properties | head -n 1)
+          echo "version_code=$FINAL_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$FINAL_NAME" >> "$GITHUB_OUTPUT"
+          echo "Auto-versioned build: v$FINAL_NAME (versionCode $FINAL_CODE)"
+
+      - name: Validate Gradle configuration & Run Unit/Robolectric Tests
+        run: ./gradlew :app:testDebugUnitTest -PautoVersion=false --no-daemon
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug -PautoVersion=false --no-daemon
+
+      - name: Decode Release Keystore (if configured in GitHub Secrets)
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
+            echo "has_release_signing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_release_signing=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not configured; skipping release APK build."
+          fi
+
+      - name: Build Signed Release APK
+        if: steps.keystore.outputs.has_release_signing == 'true'
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease -PautoVersion=false --no-daemon
+
+      - name: Verify APK Package, Version, Signature & SHA-256
+        id: verify_apk
+        run: |
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+
+          if [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
+            APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          else
+            APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "Verifying APK: $APK_PATH"
+
+          BADGING=$("$AAPT2" dump badging "$APK_PATH")
+          echo "$BADGING" | head -n 5
+
+          PKG_NAME=$(echo "$BADGING" | sed -n "s/.*name='\([^']*\)'.*/\1/p" | head -n 1)
+          VER_CODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)
+          VER_NAME=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)
+
+          if [ "$PKG_NAME" != "com.aistudio.subhombazaar.mrbskx" ]; then
+            echo "Unexpected package name: $PKG_NAME"
+            exit 1
+          fi
+
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
+          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+
+          echo "package_name=$PKG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Android APK Build Summary"
+            echo "- **APK Path**: \`$APK_PATH\`"
+            echo "- **Package Name**: \`$PKG_NAME\`"
+            echo "- **Version**: \`$VER_NAME\` (versionCode \`$VER_CODE\`)"
+            echo "- **SHA-256**: \`$SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "${{ github.workspace }}/my-upload-key.jks"
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: subhom-bazaar-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload Signed Release APK Artifact
+        if: steps.keystore.outputs.has_release_signing == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: subhom-bazaar-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: warn
+
+      - name: Publish GitHub Release (on version tag or manual release trigger)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          name: "Subhom Bazaar ${{ steps.verify_apk.outputs.version_name }} (build ${{ steps.verify_apk.outputs.version_code }})"
+          body: |
+            Automated build from GitHub Actions.
+            - Package: `${{ steps.verify_apk.outputs.package_name }}`
+            - Version: `${{ steps.verify_apk.outputs.version_name }}` (`versionCode: ${{ steps.verify_apk.outputs.version_code }}`)
+            - SHA-256: `${{ steps.verify_apk.outputs.sha256 }}`
+          files: |
+            ${{ steps.verify_apk.outputs.apk_path }}
+            version.json

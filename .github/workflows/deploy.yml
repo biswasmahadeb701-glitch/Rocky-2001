@@ -1,0 +1,208 @@
+name: Deploy Android App Bundle to Google Play Console
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      track:
+        description: "Target Google Play Console release track"
+        required: true
+        default: "internal"
+        type: choice
+        options:
+          - internal
+          - alpha
+          - beta
+          - production
+      release_status:
+        description: "Google Play release status"
+        required: true
+        default: "completed"
+        type: choice
+        options:
+          - completed
+          - draft
+          - inProgress
+          - halted
+      auto_increment_version_code:
+        description: "Increment versionCode using GitHub run number floor to avoid Play conflicts"
+        required: false
+        default: true
+        type: boolean
+      override_version_name:
+        description: "Optional versionName override (e.g., 1.0.2). Leave empty to derive from tag or Gradle."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: play-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy-play:
+    name: Build Signed AAB & Deploy to Google Play
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle with dependency caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure .env.example exists for Secrets Gradle Plugin
+        run: |
+          if [ ! -f .env.example ]; then
+            echo "GEMINI_API_KEY=placeholder" > .env.example
+          fi
+
+      - name: Resolve versionCode and versionName safely
+        id: version
+        run: |
+          chmod +x scripts/bump_version_code.sh
+          TAG_NAME=""
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME#v}"
+          fi
+          TARGET_NAME="${{ inputs.override_version_name }}"
+          if [ -z "$TARGET_NAME" ] && [ -n "$TAG_NAME" ]; then
+            TARGET_NAME="$TAG_NAME"
+          fi
+
+          if [ "${{ github.event_name == 'push' || inputs.auto_increment_version_code == true }}" = "true" ]; then
+            ARGS=(--min-code "${{ github.run_number }}")
+            if [ -n "$TARGET_NAME" ]; then
+              ARGS+=(--version-name "$TARGET_NAME")
+            else
+              ARGS+=(--bump-patch)
+            fi
+            bash scripts/bump_version_code.sh "${ARGS[@]}"
+          fi
+
+          FINAL_CODE=$(sed -nE 's/^versionCode=([0-9]+).*/\1/p' version.properties | head -n 1)
+          FINAL_NAME=$(sed -nE 's/^versionName=(.+)$/\1/p' version.properties | head -n 1)
+          echo "version_code=$FINAL_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$FINAL_NAME" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $FINAL_NAME ($FINAL_CODE)"
+
+      - name: Run unit tests before release build
+        run: ./gradlew :app:testDebugUnitTest -PautoVersion=false --no-daemon
+
+      - name: Validate signing and Play Store secrets
+        id: check_secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          MISSING=0
+          for VAR in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_PASSWORD GOOGLE_PLAY_SERVICE_ACCOUNT_JSON; do
+            if [ -z "${!VAR}" ]; then
+              echo "::error::Required GitHub Secret '$VAR' is not configured."
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Prepare temporary release keystore in runner temp
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CUSTOM_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          TEMP_KEYSTORE="${{ runner.temp }}/upload-keystore.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$TEMP_KEYSTORE"
+          chmod 600 "$TEMP_KEYSTORE"
+
+          # Align custom key alias into expected 'upload' alias in the temporary copy if needed
+          if [ -n "$CUSTOM_ALIAS" ] && [ "$CUSTOM_ALIAS" != "upload" ]; then
+            if ! keytool -list -keystore "$TEMP_KEYSTORE" -storepass:env STORE_PASSWORD -alias "upload" >/dev/null 2>&1; then
+              keytool -changealias \
+                -alias "$CUSTOM_ALIAS" \
+                -destalias "upload" \
+                -keystore "$TEMP_KEYSTORE" \
+                -storepass:env STORE_PASSWORD \
+                -keypass:env KEY_PASSWORD
+            fi
+          fi
+
+      - name: Build signed Android App Bundle (.aab)
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew :app:bundleRelease -PautoVersion=false --no-daemon
+
+      - name: Verify signed AAB integrity
+        id: verify_aab
+        run: |
+          AAB_PATH="app/build/outputs/bundle/release/app-release.aab"
+          if [ ! -f "$AAB_PATH" ]; then
+            echo "::error::Expected signed bundle not found at $AAB_PATH"
+            exit 1
+          fi
+          jarsigner -verify "$AAB_PATH"
+          AAB_SHA256=$(sha256sum "$AAB_PATH" | awk '{print $1}')
+          echo "aab_path=$AAB_PATH" >> "$GITHUB_OUTPUT"
+          echo "aab_sha256=$AAB_SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/upload-keystore.jks"
+
+      - name: Upload AAB and ProGuard mapping artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: subhom-bazaar-release-aab-v${{ steps.version.outputs.version_name }}-${{ steps.version.outputs.version_code }}
+          path: |
+            app/build/outputs/bundle/release/app-release.aab
+            app/build/outputs/mapping/release/mapping.txt
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Deploy AAB to Google Play Console
+        id: play_upload
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.aistudio.subhombazaar.mrbskx
+          releaseFiles: app/build/outputs/bundle/release/app-release.aab
+          mappingFile: app/build/outputs/mapping/release/mapping.txt
+          track: ${{ inputs.track || 'internal' }}
+          status: ${{ inputs.release_status || 'completed' }}
+          inAppUpdatePriority: 2
+
+      - name: Write Deployment Summary
+        if: always()
+        run: |
+          TARGET_TRACK="${{ inputs.track || 'internal' }}"
+          TARGET_STATUS="${{ inputs.release_status || 'completed' }}"
+          {
+            echo "### Google Play Console Deployment Report"
+            echo "- **Application ID**: \`com.aistudio.subhombazaar.mrbskx\`"
+            echo "- **Track**: \`$TARGET_TRACK\`"
+            echo "- **Release Status**: \`$TARGET_STATUS\`"
+            echo "- **Version**: \`${{ steps.version.outputs.version_name }}\` (versionCode \`${{ steps.version.outputs.version_code }}\`)"
+            echo "- **AAB SHA-256**: \`${{ steps.verify_aab.outputs.aab_sha256 }}\`"
+            echo "- **Deployment Job Status**: \`${{ job.status }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
