@@ -48,6 +48,7 @@ import com.example.ui.components.BusinessLogoView
 import com.example.ui.components.CameraSearchResultsDialog
 import com.example.ui.components.MediaAssetPreviewStrip
 import com.example.ui.components.ProductGridCard
+import com.example.ui.components.RemoteConfigSyncBadge
 import com.example.ui.components.rememberCameraSearchLauncher
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.MainViewModel
@@ -78,6 +79,7 @@ fun HomeScreen(
     val cameraSearchState by viewModel.cameraSearchState.collectAsStateWithLifecycle()
     val publicMedia by viewModel.publicMediaAssets.collectAsStateWithLifecycle()
     val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
+    val remoteConfigSyncState by viewModel.remoteConfigSyncState.collectAsStateWithLifecycle()
 
     val lang = settings.languageCode
     var showSortMenu by remember { mutableStateOf(false) }
@@ -244,6 +246,11 @@ fun HomeScreen(
                             )
                         }
                     }
+
+                    RemoteConfigSyncBadge(
+                        syncState = remoteConfigSyncState,
+                        onManualSync = { viewModel.syncRemoteConfig(manual = true) }
+                    )
 
                     IconButton(
                         onClick = onOpenSettings,

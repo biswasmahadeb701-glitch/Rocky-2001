@@ -51,6 +51,14 @@ interface ProductDao {
     @Query("DELETE FROM products WHERE id = :id")
     suspend fun deleteProductById(id: Long)
 
+    @Query("UPDATE products SET refund_enabled = :refundEnabled WHERE id = :productId")
+    suspend fun updateRefundEnabled(productId: Long, refundEnabled: Boolean)
+
+    @Query(
+        "UPDATE products SET source_mode = :sourceMode, source_type = :sourceType, is_active = :isActive WHERE id = :productId"
+    )
+    suspend fun updateSourceMode(productId: Long, sourceMode: String, sourceType: String, isActive: Boolean)
+
     @Query(
         "DELETE FROM products " +
             "WHERE stockQty <= 0 AND outOfStockSinceMillis IS NOT NULL AND outOfStockSinceMillis <= :cutoffMillis"

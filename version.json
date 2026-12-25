@@ -1,12 +1,12 @@
 {
-  "versionCode": 14,
-  "versionName": "1.0.13",
+  "versionCode": 25,
+  "versionName": "1.0.24",
   "apkUrl": "https://github.com/biswasmahadeb701-glitch/ROCKY-shopping-app/releases/latest/download/app-debug.apk",
   "downloadUrl": "https://github.com/biswasmahadeb701-glitch/ROCKY-shopping-app/releases/latest/download/app-debug.apk",
   "sha256": "",
   "releaseNotes": "Upgraded pricing transparency, delivery OTP verification, independent wallet & ledger tracking, COD reconciliation, and faster cache updates.",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
-  "releaseDate": "2026-12-23",
+  "releaseDate": "2026-12-25",
   "releaseChannel": "stable"
 }

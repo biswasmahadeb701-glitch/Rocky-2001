@@ -41,11 +41,14 @@ import com.example.ui.components.BusinessLogoView
 import com.example.ui.components.GstRegistrationCard
 import com.example.ui.components.MediaAccessPermissionsCard
 import com.example.ui.components.MediaUploadStudioCard
+import com.example.ui.components.ProductRefundToggleRow
 import com.example.data.repository.GstRegistrationValidator
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.MainViewModel
 import com.example.update.AppUpdateState
 import com.example.update.AppUpdateVerifier
+import com.example.update.ManualBuildStage
+import com.example.update.ManualBuildStatus
 import com.example.util.DeviceActions
 import kotlinx.coroutines.launch
 
@@ -70,7 +73,8 @@ fun AccountScreen(
     showWebsiteControl: Boolean = false,
     onOpenDeliveryPartner: () -> Unit = {},
     onOpenResellerBankDetails: () -> Unit = {},
-    onOpenCommerceControl: () -> Unit = {}
+    onOpenCommerceControl: () -> Unit = {},
+    onOpenEmergencyService: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -78,6 +82,7 @@ fun AccountScreen(
     val resellerBank by viewModel.resellerBankDetails.collectAsStateWithLifecycle()
     val canUseDirectPayout by viewModel.canUseDirectPayout.collectAsStateWithLifecycle()
     val inquiries by viewModel.inquiries.collectAsStateWithLifecycle()
+    val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
     val lang = settings.languageCode
 
     var showLanguageSheet by remember { mutableStateOf(false) }
@@ -91,7 +96,8 @@ fun AccountScreen(
     val gstinDisplay = GstRegistrationValidator.formatSummary(
         hasGst = supplier?.hasGst ?: true,
         gstin = supplier?.gstin.orEmpty(),
-        enrolmentId = supplier?.enrolmentId.orEmpty()
+        enrolmentId = supplier?.enrolmentId.orEmpty(),
+        holderName = supplier?.supplierName.orEmpty()
     )
     // UI-only visibility toggle: hides the duplicate "Account Settings / Media Access & App Settings"
     // row from the Account menu while preserving the top-bar settings gear button, route, and features.
@@ -235,8 +241,8 @@ fun AccountScreen(
             ) {
                 GstRegistrationCard(
                     supplier = supplier,
-                    onSave = { category, gstin, enrolmentId ->
-                        viewModel.saveGstRegistration(category, gstin, enrolmentId) { ok ->
+                    onSave = { category, holderName, gstin, enrolmentId ->
+                        viewModel.saveGstRegistration(category, gstin, enrolmentId, holderName) { ok ->
                             if (ok) showGstInfoDialog = false
                         }
                     },
@@ -523,6 +529,38 @@ fun AccountScreen(
                 )
             }
             item {
+                AccountToggleRow(
+                    icon = Icons.Outlined.Inventory2,
+                    title = "My Product",
+                    subtitle = if (runtimeConfig.featureMyProductMode) {
+                        "ON • Own inventory & direct shipping enabled"
+                    } else {
+                        "OFF • Own inventory mode disabled"
+                    },
+                    checked = runtimeConfig.featureMyProductMode,
+                    enabled = settings.isLoggedIn,
+                    onCheckedChange = { viewModel.setFeatureMyProductMode(it) },
+                    rowTestTag = "account_my_product_toggle_row",
+                    switchTestTag = "account_my_product_switch"
+                )
+            }
+            item {
+                AccountToggleRow(
+                    icon = Icons.Outlined.Autorenew,
+                    title = "Resell Product",
+                    subtitle = if (runtimeConfig.featureResellMode) {
+                        "ON • Supplier dropshipping & reseller margin enabled"
+                    } else {
+                        "OFF • Resell product mode disabled"
+                    },
+                    checked = runtimeConfig.featureResellMode,
+                    enabled = settings.isLoggedIn,
+                    onCheckedChange = { viewModel.setFeatureResellMode(it) },
+                    rowTestTag = "account_resell_product_toggle_row",
+                    switchTestTag = "account_resell_product_switch"
+                )
+            }
+            item {
                 AccountMenuRow(
                     icon = Icons.Outlined.Sell,
                     title = AppStrings.get(lang, "resell_dashboard"),
@@ -539,6 +577,17 @@ fun AccountScreen(
                     badge = "v2",
                     onClick = onOpenCommerceControl,
                     testTag = "commerce_control_row"
+                )
+            }
+            item {
+                AccountMenuRow(
+                    icon = Icons.Outlined.Emergency,
+                    title = "Emergency Service",
+                    subtitle = "Business profile auth, biometric unlock, cloud recovery & priority support",
+                    badge = "New",
+                    iconTint = ErrorRed,
+                    onClick = onOpenEmergencyService,
+                    testTag = "emergency_service_menu_row"
                 )
             }
             if (showDuplicateAccountSettingsRow) {
@@ -777,6 +826,78 @@ private fun AccountMenuRow(
     }
 }
 
+@Composable
+private fun AccountToggleRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    rowTestTag: String,
+    switchTestTag: String
+) {
+    Surface(
+        color = SurfaceWhite,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(rowTestTag)
+    ) {
+        Column {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (checked) MagentaPrimary else TextSecondary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = TextPrimary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            color = if (checked) SuccessContainer else ErrorRed.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(
+                                text = if (checked) "ON" else "OFF",
+                                color = if (checked) SuccessGreen else ErrorRed,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = checked,
+                    enabled = enabled,
+                    onCheckedChange = onCheckedChange,
+                    modifier = Modifier.testTag(switchTestTag)
+                )
+            }
+            HorizontalDivider(color = CardBorder, thickness = 0.6.dp)
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AccountSettingsScreen(
@@ -797,13 +918,16 @@ fun AccountSettingsScreen(
     val inquiries by viewModel.inquiries.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val updateHistory by viewModel.updateHistory.collectAsStateWithLifecycle()
+    val manualBuildStatus by viewModel.manualBuildStatus.collectAsStateWithLifecycle()
+    val refundSettingUi by viewModel.refundSettingUiState.collectAsStateWithLifecycle()
     val ledgerEntries by viewModel.ledgerEntries.collectAsStateWithLifecycle()
     val healthSnapshot by viewModel.healthSnapshot.collectAsStateWithLifecycle()
     val mediaAssets by viewModel.mediaAssets.collectAsStateWithLifecycle()
     val gstinDisplay = GstRegistrationValidator.formatSummary(
         hasGst = supplier?.hasGst ?: true,
         gstin = supplier?.gstin.orEmpty(),
-        enrolmentId = supplier?.enrolmentId.orEmpty()
+        enrolmentId = supplier?.enrolmentId.orEmpty(),
+        holderName = supplier?.supplierName.orEmpty()
     )
 
     var bizName by remember(settings.businessName) { mutableStateOf(settings.businessName) }
@@ -820,6 +944,9 @@ fun AccountSettingsScreen(
     var pendingLogoUri by remember { mutableStateOf<Uri?>(null) }
     var showNotifPermDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
+    var showReviewChangesDialog by remember { mutableStateOf(false) }
+    var showConfirmBuildDialog by remember { mutableStateOf(false) }
+    var showConfirmUpdateCheckDialog by remember { mutableStateOf(false) }
 
     var pendingCamLogoUri by remember { mutableStateOf<Uri?>(null) }
 
@@ -895,12 +1022,123 @@ fun AccountSettingsScreen(
         )
     }
 
+    if (showReviewChangesDialog) {
+        AlertDialog(
+            onDismissRequest = { showReviewChangesDialog = false },
+            icon = { Icon(Icons.Outlined.Description, contentDescription = null, tint = MagentaPrimary) },
+            title = { Text("Review Pending Changes", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        ManualBuildStatus.BUILDING_EXPLANATION,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    HorizontalDivider(color = CardBorder)
+                    if (manualBuildStatus.pendingChangesSummary.isEmpty()) {
+                        Text("No pending changes listed.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        manualBuildStatus.pendingChangesSummary.forEach { change ->
+                            Text("• $change", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    Surface(
+                        color = WarningAmber.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "No ZIP file, APK download, build, or deployment will start automatically.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextPrimary,
+                            modifier = Modifier.padding(8.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { showReviewChangesDialog = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary)
+                ) { Text("Close", color = Color.White) }
+            }
+        )
+    }
+
+    if (showConfirmBuildDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmBuildDialog = false },
+            icon = { Icon(Icons.Outlined.Build, contentDescription = null, tint = MagentaPrimary) },
+            title = { Text("Confirm Manual Build?", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "You are about to manually trigger the approved build workflow (build-apk.yml on branch main).",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        ManualBuildStatus.BUILDING_EXPLANATION,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Text(
+                        "This action requires a valid GitHub Actions token configured in Security Settings. Nothing will be auto-installed.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = WarningAmber
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmBuildDialog = false
+                        viewModel.confirmAndStartManualBuild()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary),
+                    modifier = Modifier.testTag("dialog_confirm_build_btn")
+                ) { Text("Confirm & Build", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showConfirmBuildDialog = false },
+                    modifier = Modifier.testTag("dialog_cancel_build_btn")
+                ) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showConfirmUpdateCheckDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmUpdateCheckDialog = false },
+            icon = { Icon(Icons.Outlined.SystemUpdate, contentDescription = null, tint = MagentaPrimary) },
+            title = { Text("Check Approved Update Feed?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "This will read version metadata only from:\n$feedUrlDraft\n\nNo APK or ZIP file will be downloaded unless you confirm again in the update dialog.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmUpdateCheckDialog = false
+                        viewModel.checkForAppUpdate(manual = true, overrideUrl = feedUrlDraft)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary),
+                    modifier = Modifier.testTag("dialog_confirm_update_check_btn")
+                ) { Text("Check Metadata", color = Color.White) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmUpdateCheckDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     LaunchedEffect(focusSocialSection, focusLogoSection) {
         when {
-            focusLogoSection -> listState.animateScrollToItem(if (focusSocialSection) 7 else 6)
-            focusSocialSection -> listState.animateScrollToItem(5)
+            focusLogoSection -> listState.animateScrollToItem(if (focusSocialSection) 8 else 7)
+            focusSocialSection -> listState.animateScrollToItem(6)
         }
     }
 
@@ -1047,14 +1285,14 @@ fun AccountSettingsScreen(
                 }
             }
 
-            // GST Registration (Businessman + GST Number | Student + Enrolment ID)
+            // GST Registration (Businessman + GST Holder Name & Number | Student + Student Name & Enrolment ID)
             item {
                 GstRegistrationCard(
                     supplier = supplier,
-                    onSave = { category, gstin, enrolmentId ->
-                        viewModel.saveGstRegistration(category, gstin, enrolmentId)
+                    onSave = { category, holderName, gstin, enrolmentId ->
+                        viewModel.saveGstRegistration(category, gstin, enrolmentId, holderName)
                     },
-                    title = "GST Number",
+                    title = "GST Registration",
                     modifier = Modifier.testTag("settings_gst_number_card")
                 )
             }
@@ -1092,6 +1330,121 @@ fun AccountSettingsScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary),
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Save Business Contact") }
+                    }
+                }
+            }
+
+            // Product Refund ON/OFF (relocated from Product Listing Studio into Main Settings)
+            item(key = "settings_product_refund_card") {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SurfaceWhite),
+                    border = BorderStroke(1.dp, CardBorder),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_product_refund_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Product Refund",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MagentaPrimary
+                            )
+                            if (refundSettingUi.isSaving) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MagentaPrimary
+                                    )
+                                    Text(
+                                        text = "Saving...",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MagentaPrimary
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = "Controls whether product refund requests are enabled across the store, checkout, order management, and new listings. When OFF, refund actions are hidden and blocked.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        ProductRefundToggleRow(
+                            refundEnabled = runtimeConfig.featureProductRefund,
+                            enabled = settings.isLoggedIn && !refundSettingUi.isSaving,
+                            onToggle = { viewModel.setFeatureProductRefundEnabled(it) },
+                            testTag = "settings_product_refund_switch"
+                        )
+                        refundSettingUi.lastSuccessMessage?.let { msg ->
+                            Surface(
+                                color = SuccessContainer,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_product_refund_success")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.CheckCircle,
+                                        contentDescription = "Saved",
+                                        tint = SuccessGreen,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = msg,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = SuccessGreen,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                        refundSettingUi.lastErrorMessage?.let { err ->
+                            Surface(
+                                color = ErrorRed.copy(alpha = 0.1f),
+                                border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.4f)),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_product_refund_error")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.WarningAmber,
+                                        contentDescription = "Save error",
+                                        tint = ErrorRed,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = err,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ErrorRed,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1494,7 +1847,7 @@ fun AccountSettingsScreen(
                     modifier = Modifier.testTag("apk_update_manager_card")
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("App Updates & GitHub Release Manager", style = MaterialTheme.typography.titleMedium, color = MagentaPrimary)
+                        Text("App Updates & Manual Build Control", style = MaterialTheme.typography.titleMedium, color = MagentaPrimary)
                         Text(
                             "Installed: v${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE}) • ${BuildConfig.APPLICATION_ID}",
                             style = MaterialTheme.typography.bodySmall
@@ -1504,13 +1857,153 @@ fun AccountSettingsScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary
                         )
-                        SwitchRow("Auto-Check Updates on Launch", settings.autoCheckUpdates) {
-                            viewModel.setAutoCheckUpdates(it)
+                        Surface(
+                            color = MagentaLightContainer,
+                            border = BorderStroke(1.dp, MagentaSoftBorder),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("manual_update_policy_banner")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Security,
+                                    contentDescription = "Manual update control active",
+                                    tint = MagentaPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Manual Update Control Active • Automatic downloads, rebuilds, and installs are disabled.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MagentaPrimary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
+
+                        HorizontalDivider(color = CardBorder, modifier = Modifier.padding(vertical = 4.dp))
+
+                        // Manual Build Confirmation Section
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Manual Build Approval",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            val (pillBg, pillFg) = when (manualBuildStatus.stage) {
+                                ManualBuildStage.BUILD_COMPLETED -> SuccessContainer to SuccessGreen
+                                ManualBuildStage.BUILD_FAILED -> ErrorRed.copy(alpha = 0.12f) to ErrorRed
+                                ManualBuildStage.BUILDING,
+                                ManualBuildStage.BUILD_CONFIRMED -> MagentaLightContainer to MagentaPrimary
+                                ManualBuildStage.PENDING_APPROVAL,
+                                ManualBuildStage.CHANGES_DETECTED -> WarningAmber.copy(alpha = 0.14f) to WarningAmber
+                                else -> BackgroundSoft to TextSecondary
+                            }
+                            Surface(
+                                color = pillBg,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.testTag("manual_build_stage_pill")
+                            ) {
+                                Text(
+                                    text = manualBuildStatus.stage.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = pillFg,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = ManualBuildStatus.BUILDING_EXPLANATION,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        Text(
+                            text = manualBuildStatus.statusMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextPrimary
+                        )
+                        if (manualBuildStatus.isBuildInProgress) {
+                            LinearProgressIndicator(
+                                progress = { (manualBuildStatus.progressPercent / 100f).coerceIn(0.05f, 1f) },
+                                color = MagentaPrimary,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        manualBuildStatus.errorDetail?.let { err ->
+                            Surface(
+                                color = ErrorRed.copy(alpha = 0.1f),
+                                border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.4f)),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ErrorRed,
+                                    modifier = Modifier.padding(8.dp)
+                                )
+                            }
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedButton(
+                                onClick = { showReviewChangesDialog = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("review_changes_button")
+                            ) {
+                                Text("Review Changes", maxLines = 1)
+                            }
+                            if (manualBuildStatus.canCancelBuild) {
+                                OutlinedButton(
+                                    onClick = { viewModel.cancelManualBuild() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("cancel_manual_build_button")
+                                ) {
+                                    Text("Cancel", color = ErrorRed, maxLines = 1)
+                                }
+                            }
+                        }
+                        Button(
+                            onClick = { showConfirmBuildDialog = true },
+                            enabled = manualBuildStatus.canConfirmBuild && !manualBuildStatus.isBuildInProgress,
+                            colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("confirm_build_button")
+                        ) {
+                            Text(
+                                text = when (manualBuildStatus.stage) {
+                                    ManualBuildStage.BUILDING,
+                                    ManualBuildStage.BUILD_CONFIRMED -> "Building..."
+                                    ManualBuildStage.BUILD_COMPLETED -> "Build Dispatched"
+                                    else -> "Confirm & Build"
+                                },
+                                color = Color.White
+                            )
+                        }
+
+                        HorizontalDivider(color = CardBorder, modifier = Modifier.padding(vertical = 4.dp))
+
                         OutlinedTextField(
                             value = feedUrlDraft,
                             onValueChange = { feedUrlDraft = it },
-                            label = { Text("GitHub Raw version.json URL") },
+                            label = { Text("Approved GitHub Raw version.json URL") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -1528,24 +2021,25 @@ fun AccountSettingsScreen(
                             ) { Text("Reset Default") }
                         }
                         Button(
-                            onClick = { viewModel.checkForAppUpdate(manual = true, overrideUrl = feedUrlDraft) },
+                            onClick = { showConfirmUpdateCheckDialog = true },
                             colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .testTag("check_updates_now_button")
                         ) {
                             val label = when (updateState) {
                                 is AppUpdateState.Checking -> "Checking..."
-                                is AppUpdateState.UpdateAvailable -> "New Update Available • Open"
-                                else -> "Check for Updates Now"
+                                is AppUpdateState.UpdateAvailable -> "Update Available • Review"
+                                else -> "Check Approved Update Feed"
                             }
                             Text(label, color = Color.White)
                         }
                         val statusText = when (val st = updateState) {
                             is AppUpdateState.UpToDate -> "Status: Up to date (v${st.currentVersionName})"
-                            is AppUpdateState.UpdateAvailable -> "Status: Update v${st.remote.versionName} (${st.remote.versionCode}) available!"
+                            is AppUpdateState.UpdateAvailable -> "Status: Update v${st.remote.versionName} (${st.remote.versionCode}) available — awaiting manual confirmation"
                             is AppUpdateState.Error -> "Status: ${st.message}"
-                            else -> "Status: Ready"
+                            else -> "Status: Manual mode ready (no automatic downloads)"
                         }
                         Text(statusText, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                         if (updateHistory.isNotEmpty()) {

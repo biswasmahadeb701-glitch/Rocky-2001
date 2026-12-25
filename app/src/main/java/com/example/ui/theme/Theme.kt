@@ -89,6 +89,8 @@ private fun buildCustomColorScheme(config: RuntimeAppConfig): ColorScheme {
     val surf = parseHexColorOrNull(config.customSurfaceHex) ?: defaultSurface
     val prim = parseHexColorOrNull(config.customPrimaryHex)
         ?: if (isDarkBg) Color(0xFFF472D0) else MagentaPrimary
+    val secDark = parseHexColorOrNull(config.customSecondaryHex) ?: Color(0xFFFF8A80)
+    val secLight = parseHexColorOrNull(config.customSecondaryHex) ?: FestiveCrimson
     val onBg = if (isDarkBg) Color(0xFFF5F5F5) else TextPrimary
     val onSurf = if (surf.luminance() < 0.35f) Color(0xFFF5F5F5) else TextPrimary
     val onSurfVar = if (surf.luminance() < 0.35f) Color(0xFFC8C5D0) else TextSecondary
@@ -100,7 +102,7 @@ private fun buildCustomColorScheme(config: RuntimeAppConfig): ColorScheme {
             onPrimary = onPrim,
             primaryContainer = prim.copy(alpha = 0.25f),
             onPrimaryContainer = Color(0xFFFFD8F0),
-            secondary = Color(0xFFFF8A80),
+            secondary = secDark,
             onSecondary = Color(0xFF490000),
             tertiary = FestiveGold,
             background = bg,
@@ -119,7 +121,7 @@ private fun buildCustomColorScheme(config: RuntimeAppConfig): ColorScheme {
             onPrimary = onPrim,
             primaryContainer = prim.copy(alpha = 0.14f),
             onPrimaryContainer = MagentaDark,
-            secondary = FestiveCrimson,
+            secondary = secLight,
             onSecondary = Color.White,
             secondaryContainer = FestiveGoldSoft,
             onSecondaryContainer = Color(0xFF5D4000),

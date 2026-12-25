@@ -51,7 +51,11 @@ data class ProductEntity(
     @androidx.room.ColumnInfo(name = "is_active", defaultValue = "1")
     val isActive: Boolean = true,
     @androidx.room.ColumnInfo(name = "owner_commission_rate_percent", defaultValue = "10.0")
-    val ownerCommissionRatePercent: Double = 10.0
+    val ownerCommissionRatePercent: Double = 10.0,
+    @androidx.room.ColumnInfo(name = "refund_enabled", defaultValue = "1")
+    val refundEnabled: Boolean = true,
+    @androidx.room.ColumnInfo(name = "source_mode", defaultValue = "resell")
+    val sourceMode: String = "resell" // "resell" | "my_product" | "off"
 )
 
 @Entity(tableName = "cart_items")
@@ -122,7 +126,9 @@ data class OrderEntity(
     @androidx.room.ColumnInfo(name = "cash_collected_inr", defaultValue = "0.0")
     val cashCollectedInr: Double = 0.0,
     @androidx.room.ColumnInfo(name = "cash_reconciled", defaultValue = "0")
-    val cashReconciled: Boolean = false
+    val cashReconciled: Boolean = false,
+    @androidx.room.ColumnInfo(name = "refund_enabled_snapshot", defaultValue = "1")
+    val refundEnabledSnapshot: Boolean = true
 )
 
 @Entity(tableName = "reviews")
@@ -476,7 +482,9 @@ data class PricingAuditLogEntity(
     val newValue: String,
     val outcome: String = "APPLIED", // "APPLIED" or "BLOCKED"
     val notes: String = "",
-    val createdAtMillis: Long = System.currentTimeMillis()
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    @androidx.room.ColumnInfo(name = "actor_user_id", defaultValue = "")
+    val actorUserId: String = ""
 )
 
 

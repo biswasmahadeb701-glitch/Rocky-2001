@@ -76,9 +76,11 @@ object MiniJson {
             }
             while (pos < s.length) {
                 skipWs()
+                if (!peekIs('"')) throw IllegalArgumentException("Expected quoted key at $pos")
                 val key = readString()
                 skipWs()
-                if (peekIs(':')) pos++
+                if (!peekIs(':')) throw IllegalArgumentException("Expected ':' at $pos")
+                pos++
                 val value = readValue()
                 map[key] = value
                 skipWs()
@@ -86,12 +88,12 @@ object MiniJson {
                     pos++
                 } else if (peekIs('}')) {
                     pos++
-                    break
+                    return map
                 } else {
-                    break
+                    throw IllegalArgumentException("Expected ',' or '}' at $pos")
                 }
             }
-            return map
+            throw IllegalArgumentException("Unterminated JSON object")
         }
 
         private fun readArray(): List<Any?> {
@@ -109,20 +111,25 @@ object MiniJson {
                     pos++
                 } else if (peekIs(']')) {
                     pos++
-                    break
+                    return list
                 } else {
-                    break
+                    throw IllegalArgumentException("Expected ',' or ']' at $pos")
                 }
             }
-            return list
+            throw IllegalArgumentException("Unterminated JSON array")
         }
 
         private fun readString(): String {
+            if (!peekIs('"')) throw IllegalArgumentException("Expected '\"' at $pos")
             pos++ // opening '"'
             val sb = StringBuilder()
+            var closed = false
             while (pos < s.length) {
                 val c = s[pos++]
-                if (c == '"') break
+                if (c == '"') {
+                    closed = true
+                    break
+                }
                 if (c == '\\' && pos < s.length) {
                     val esc = s[pos++]
                     when (esc) {
@@ -141,16 +148,21 @@ object MiniJson {
                     sb.append(c)
                 }
             }
+            if (!closed) throw IllegalArgumentException("Unterminated JSON string")
             return sb.toString()
         }
 
         private fun readBoolean(): Boolean {
-            return if (s.startsWith("true", pos)) {
-                pos += 4
-                true
-            } else {
-                pos += 5
-                false
+            return when {
+                s.startsWith("true", pos) -> {
+                    pos += 4
+                    true
+                }
+                s.startsWith("false", pos) -> {
+                    pos += 5
+                    false
+                }
+                else -> throw IllegalArgumentException("Invalid boolean at $pos")
             }
         }
 
@@ -163,10 +175,16 @@ object MiniJson {
 }
 
 data class RuntimeAppConfig(
+    val configVersion: Int = 1,
+    val updatedAt: String = "",
+    val minCompatibleVersion: Int = 1,
     val themeMode: String = "DEFAULT", // DEFAULT, DARK, BLACK_AMOLED, CUSTOM
     val customBackgroundHex: String = "",
     val customSurfaceHex: String = "",
     val customPrimaryHex: String = "",
+    val customSecondaryHex: String = "",
+    val fontScalePreset: String = "DEFAULT", // DEFAULT, COMPACT, LARGE
+    val navigationEnabled: Boolean = true,
     val homepageSectionOrder: List<String> = HomeSectionId.defaultOrder,
     val showHeroBanner: Boolean = true,
     val showQuickActions: Boolean = true,
@@ -176,6 +194,10 @@ data class RuntimeAppConfig(
     val showBuyNowButton: Boolean = true,
     val showCameraSearch: Boolean = true,
     val showVoiceSearch: Boolean = true,
+    val featureProductRefund: Boolean = true,
+    val featureResellMode: Boolean = true,
+    val featureMyProductMode: Boolean = true,
+    val maintenanceMode: Boolean = false,
     val homepageBannerTitle: String = "",
     val homepageBannerSubtitle: String = "",
     val loginHeaderText: String = "",
@@ -184,10 +206,16 @@ data class RuntimeAppConfig(
 ) {
     fun toJson(): String = buildString {
         append('{')
+        append("\"config_version\":$configVersion,")
+        append("\"updated_at\":\"${MiniJson.escape(updatedAt)}\",")
+        append("\"min_compatible_version\":$minCompatibleVersion,")
         append("\"themeMode\":\"${MiniJson.escape(themeMode)}\",")
         append("\"customBackgroundHex\":\"${MiniJson.escape(customBackgroundHex)}\",")
         append("\"customSurfaceHex\":\"${MiniJson.escape(customSurfaceHex)}\",")
         append("\"customPrimaryHex\":\"${MiniJson.escape(customPrimaryHex)}\",")
+        append("\"customSecondaryHex\":\"${MiniJson.escape(customSecondaryHex)}\",")
+        append("\"fontScalePreset\":\"${MiniJson.escape(fontScalePreset)}\",")
+        append("\"navigationEnabled\":$navigationEnabled,")
         append("\"homepageSectionOrder\":[")
         append(homepageSectionOrder.joinToString(",") { "\"${MiniJson.escape(it)}\"" })
         append("],")
@@ -199,6 +227,10 @@ data class RuntimeAppConfig(
         append("\"showBuyNowButton\":$showBuyNowButton,")
         append("\"showCameraSearch\":$showCameraSearch,")
         append("\"showVoiceSearch\":$showVoiceSearch,")
+        append("\"feature_product_refund\":$featureProductRefund,")
+        append("\"feature_resell_mode\":$featureResellMode,")
+        append("\"feature_my_product_mode\":$featureMyProductMode,")
+        append("\"maintenance_mode\":$maintenanceMode,")
         append("\"homepageBannerTitle\":\"${MiniJson.escape(homepageBannerTitle)}\",")
         append("\"homepageBannerSubtitle\":\"${MiniJson.escape(homepageBannerSubtitle)}\",")
         append("\"loginHeaderText\":\"${MiniJson.escape(loginHeaderText)}\",")
@@ -245,11 +277,22 @@ data class RuntimeAppConfig(
                         )
                     } ?: emptyList()
 
+                val cfgVersion = (obj["config_version"] ?: obj["configVersion"])
+                    ?.toString()?.toDoubleOrNull()?.toInt()?.coerceAtLeast(1) ?: 1
+                val minCompat = (obj["min_compatible_version"] ?: obj["minCompatibleVersion"])
+                    ?.toString()?.toDoubleOrNull()?.toInt()?.coerceAtLeast(1) ?: 1
+
                 RuntimeAppConfig(
+                    configVersion = cfgVersion,
+                    updatedAt = ((obj["updated_at"] ?: obj["updatedAt"]) as? String).orEmpty(),
+                    minCompatibleVersion = minCompat,
                     themeMode = (obj["themeMode"] as? String) ?: "DEFAULT",
                     customBackgroundHex = (obj["customBackgroundHex"] as? String).orEmpty(),
                     customSurfaceHex = (obj["customSurfaceHex"] as? String).orEmpty(),
                     customPrimaryHex = (obj["customPrimaryHex"] as? String).orEmpty(),
+                    customSecondaryHex = (obj["customSecondaryHex"] as? String).orEmpty(),
+                    fontScalePreset = (obj["fontScalePreset"] as? String) ?: "DEFAULT",
+                    navigationEnabled = (obj["navigationEnabled"] as? Boolean) ?: true,
                     homepageSectionOrder = order,
                     showHeroBanner = (obj["showHeroBanner"] as? Boolean) ?: true,
                     showQuickActions = (obj["showQuickActions"] as? Boolean) ?: true,
@@ -259,6 +302,10 @@ data class RuntimeAppConfig(
                     showBuyNowButton = (obj["showBuyNowButton"] as? Boolean) ?: true,
                     showCameraSearch = (obj["showCameraSearch"] as? Boolean) ?: true,
                     showVoiceSearch = (obj["showVoiceSearch"] as? Boolean) ?: true,
+                    featureProductRefund = ((obj["feature_product_refund"] ?: obj["featureProductRefund"] ?: obj["refundEnabled"]) as? Boolean) ?: true,
+                    featureResellMode = ((obj["feature_resell_mode"] ?: obj["featureResellMode"]) as? Boolean) ?: true,
+                    featureMyProductMode = ((obj["feature_my_product_mode"] ?: obj["featureMyProductMode"]) as? Boolean) ?: true,
+                    maintenanceMode = ((obj["maintenance_mode"] ?: obj["maintenanceMode"]) as? Boolean) ?: false,
                     homepageBannerTitle = (obj["homepageBannerTitle"] as? String).orEmpty(),
                     homepageBannerSubtitle = (obj["homepageBannerSubtitle"] as? String).orEmpty(),
                     loginHeaderText = (obj["loginHeaderText"] as? String).orEmpty(),
@@ -268,6 +315,18 @@ data class RuntimeAppConfig(
             } catch (_: Exception) {
                 RuntimeAppConfig()
             }
+        }
+
+        /**
+         * Strict parser that returns Result.failure on malformed JSON instead of silently swallowing errors.
+         * Unknown fields are safely ignored for forward compatibility.
+         */
+        fun parseStrict(raw: String): Result<RuntimeAppConfig> = runCatching {
+            if (raw.isBlank()) throw IllegalArgumentException("Empty remote config JSON")
+            val obj = MiniJson.parseObject(raw)
+            // Confirm it's a valid object map before delegating defaults
+            if (obj.isEmpty()) throw IllegalArgumentException("Remote config payload is empty")
+            fromJson(raw)
         }
     }
 }
@@ -280,14 +339,24 @@ sealed interface ConfigValidationResult {
 object RuntimeConfigValidator {
     private val HEX_REGEX = Regex("^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
     private val ALLOWED_THEMES = setOf("DEFAULT", "DARK", "BLACK_AMOLED", "CUSTOM")
+    private val ALLOWED_FONT_SCALES = setOf("DEFAULT", "COMPACT", "LARGE")
 
     fun isValidHexColor(value: String): Boolean =
         value.isBlank() || HEX_REGEX.matches(value.trim())
 
     fun validate(config: RuntimeAppConfig): ConfigValidationResult {
         val reasons = mutableListOf<String>()
+        if (config.configVersion < 1) {
+            reasons += "config_version must be >= 1"
+        }
+        if (config.minCompatibleVersion < 1) {
+            reasons += "min_compatible_version must be >= 1"
+        }
         if (config.themeMode !in ALLOWED_THEMES) {
             reasons += "Unsupported themeMode '${config.themeMode}'"
+        }
+        if (config.fontScalePreset !in ALLOWED_FONT_SCALES) {
+            reasons += "Unsupported fontScalePreset '${config.fontScalePreset}'"
         }
         if (!isValidHexColor(config.customBackgroundHex)) {
             reasons += "Invalid background hex color '${config.customBackgroundHex}'"
@@ -297,6 +366,9 @@ object RuntimeConfigValidator {
         }
         if (!isValidHexColor(config.customPrimaryHex)) {
             reasons += "Invalid primary hex color '${config.customPrimaryHex}'"
+        }
+        if (!isValidHexColor(config.customSecondaryHex)) {
+            reasons += "Invalid secondary hex color '${config.customSecondaryHex}'"
         }
         if (config.homepageSectionOrder.isEmpty() || HomeSectionId.CATALOG !in config.homepageSectionOrder) {
             reasons += "Homepage layout must retain the product CATALOG section"
@@ -348,6 +420,9 @@ object RuntimeConfigValidator {
         }
         if (previous.showVoiceSearch != next.showVoiceSearch) {
             changes += if (next.showVoiceSearch) "Show Voice Search Icon" else "Hide Voice Search Icon"
+        }
+        if (previous.featureProductRefund != next.featureProductRefund) {
+            changes += if (next.featureProductRefund) "Product Refund: ON" else "Product Refund: OFF"
         }
         if (previous.homepageBannerTitle != next.homepageBannerTitle) {
             changes += "Banner Title -> ${next.homepageBannerTitle.ifBlank { "Default Campaign" }}"

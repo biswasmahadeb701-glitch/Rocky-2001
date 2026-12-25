@@ -35,6 +35,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ai.configureAppCheck
@@ -67,6 +70,7 @@ sealed interface AppRoute {
     data object ResellDashboard : AppRoute
     data object ResellerBankDetails : AppRoute
     data object CommerceControl : AppRoute
+    data object EmergencyService : AppRoute
     data class AdminCommandAndHealth(val initialTab: Int = 0) : AppRoute
     data class WebsiteControlCenter(val initialTab: Int = 0) : AppRoute
     data class InAppWebView(val url: String, val title: String = "") : AppRoute
@@ -124,9 +128,21 @@ fun SubhomBazaarRoot(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.syncRemoteConfig(manual = false)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(settings.isLoggedIn, settings.websiteApiBaseUrl) {
         if (settings.isLoggedIn) {
             websiteVm.refreshRemoteFeatureFlags()
+            vm.syncRemoteConfig(manual = false)
         } else {
             websiteVm.logoutSession("Signed out")
             backStack.clear()
@@ -295,7 +311,7 @@ fun SubhomBazaarRoot(
 
                                 Box(modifier = Modifier.weight(1f)) {
                                     Column(modifier = Modifier.fillMaxSize()) {
-                                        if (settings.websiteMaintenanceMode) {
+                                        if (settings.websiteMaintenanceMode || runtimeConfig.maintenanceMode) {
                                             Surface(
                                                 color = WarningAmber,
                                                 modifier = Modifier
@@ -427,7 +443,8 @@ fun SubhomBazaarRoot(
                         showWebsiteControl = canAccessWebsiteControl,
                         onOpenDeliveryPartner = { pushRoute(AppRoute.DeliveryPartner) },
                         onOpenResellerBankDetails = { pushRoute(AppRoute.ResellerBankDetails) },
-                        onOpenCommerceControl = { pushRoute(AppRoute.CommerceControl) }
+                        onOpenCommerceControl = { pushRoute(AppRoute.CommerceControl) },
+                        onOpenEmergencyService = { pushRoute(AppRoute.EmergencyService) }
                     )
                 }
 
@@ -535,6 +552,16 @@ fun SubhomBazaarRoot(
                         viewModel = vm,
                         onBack = ::popRoute,
                         onOpenBankDetails = { pushRoute(AppRoute.ResellerBankDetails) }
+                    )
+                }
+
+                AppRoute.EmergencyService -> {
+                    EmergencyServiceScreen(
+                        onBack = ::popRoute,
+                        onOpenWebsiteControl = {
+                            if (canAccessWebsiteControl) pushRoute(AppRoute.WebsiteControlCenter(0))
+                        },
+                        onOpenCommerceControl = { pushRoute(AppRoute.CommerceControl) }
                     )
                 }
 

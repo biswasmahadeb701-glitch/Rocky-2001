@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.example.data.repository.ProductSourceMode
 import com.example.l10n.AppStrings
 import com.example.ui.components.MediaAssetPreviewStrip
 import com.example.ui.components.ProductVisual
@@ -118,6 +119,8 @@ fun ProductDetailScreen(
             )
         },
         bottomBar = {
+            val sourceMode = ProductSourceMode.fromProduct(currentProduct)
+            val canPurchase = currentProduct.stockQty > 0 && sourceMode.allowsPurchase
             if (runtimeConfig.showResellButton || runtimeConfig.showBuyNowButton) {
                 Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 8.dp) {
                     Row(
@@ -130,10 +133,10 @@ fun ProductDetailScreen(
                         if (runtimeConfig.showResellButton) {
                             OutlinedButton(
                                 onClick = { onResellClick(currentProduct.id) },
-                                enabled = currentProduct.stockQty > 0,
+                                enabled = canPurchase,
                                 border = BorderStroke(
                                     1.5.dp,
-                                    if (currentProduct.stockQty > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                                    if (canPurchase) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
                                 ),
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(
@@ -164,7 +167,7 @@ fun ProductDetailScreen(
                                     viewModel.addToCart(currentProduct, selectedVariant)
                                     onBuyNowNavigateCart()
                                 },
-                                enabled = currentProduct.stockQty > 0,
+                                enabled = canPurchase,
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                                 modifier = Modifier
@@ -173,7 +176,11 @@ fun ProductDetailScreen(
                                     .testTag("detail_buy_now")
                             ) {
                                 Text(
-                                    if (currentProduct.stockQty > 0) AppStrings.get(lang, "buy_now") else AppStrings.get(lang, "out_of_stock"),
+                                    when {
+                                        !sourceMode.allowsPurchase -> "Unavailable"
+                                        currentProduct.stockQty > 0 -> AppStrings.get(lang, "buy_now")
+                                        else -> AppStrings.get(lang, "out_of_stock")
+                                    },
                                     color = MaterialTheme.colorScheme.onPrimary,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1
@@ -253,11 +260,53 @@ fun ProductDetailScreen(
                     }
                 }
 
+                val currentSourceMode = ProductSourceMode.fromProduct(currentProduct)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = if (currentProduct.refundEnabled && runtimeConfig.featureProductRefund) SuccessContainer
+                        else Color(0xFFFEE2E2),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.testTag("detail_refund_policy_badge")
+                    ) {
+                        Text(
+                            text = if (currentProduct.refundEnabled && runtimeConfig.featureProductRefund) {
+                                "Refundable"
+                            } else {
+                                "Non-Refundable"
+                            },
+                            color = if (currentProduct.refundEnabled && runtimeConfig.featureProductRefund) SuccessGreen else ErrorRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    if (!currentSourceMode.allowsPurchase) {
+                        Surface(
+                            color = Color(0xFFFEE2E2),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "Temporarily Unavailable",
+                                color = ErrorRed,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+
                 Text(
-                    text = if (currentProduct.stockQty > 0) "In Stock: ${currentProduct.stockQty} units • Sold by ${currentProduct.supplierName}"
-                    else "Out of stock — automatically removed after 2 days if not restocked.",
+                    text = when {
+                        !currentSourceMode.allowsPurchase -> "Product source is currently turned OFF — purchases disabled."
+                        currentProduct.stockQty > 0 -> "In Stock: ${currentProduct.stockQty} units • Sold by ${currentProduct.supplierName}"
+                        else -> "Out of stock — automatically removed after 2 days if not restocked."
+                    },
                     fontSize = 13.sp,
-                    color = if (currentProduct.stockQty > 0) SuccessGreen else ErrorRed,
+                    color = if (currentProduct.stockQty > 0 && currentSourceMode.allowsPurchase) SuccessGreen else ErrorRed,
                     fontWeight = FontWeight.Medium
                 )
 

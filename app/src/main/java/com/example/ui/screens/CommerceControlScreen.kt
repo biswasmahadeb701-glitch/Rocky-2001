@@ -23,6 +23,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.OrderEntity
 import com.example.data.local.ProductEntity
 import com.example.data.repository.*
+import com.example.ui.components.ProductRefundToggleRow
+import com.example.ui.components.ProductSourceModeSelector
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.MainViewModel
 
@@ -125,7 +127,41 @@ private fun PricingAndSourceTab(
     products: List<ProductEntity>,
     viewModel: MainViewModel
 ) {
+    val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
     var editingProduct by remember { mutableStateOf<ProductEntity?>(null) }
+    var pendingModeWarning by remember {
+        mutableStateOf<Triple<ProductEntity, ProductSourceMode, PendingOrderCheckResult>?>(null)
+    }
+
+    pendingModeWarning?.let { (prod, targetMode, check) ->
+        AlertDialog(
+            onDismissRequest = { pendingModeWarning = null },
+            icon = { Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = WarningAmber) },
+            title = { Text("Active Orders Found", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    check.buildWarningMessage(prod.title, targetMode),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.setProductSourceMode(prod, targetMode)
+                        pendingModeWarning = null
+                    },
+                    modifier = Modifier.testTag("confirm_source_mode_change_btn")
+                ) {
+                    Text("Change Anyway")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingModeWarning = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 
     editingProduct?.let { prod ->
         ProductPricingEditorDialog(
@@ -219,6 +255,29 @@ private fun PricingAndSourceTab(
                             }
                         }
                     }
+                    ProductRefundToggleRow(
+                        refundEnabled = prod.refundEnabled,
+                        enabled = runtimeConfig.featureProductRefund,
+                        onToggle = { enabled -> viewModel.setProductRefundEnabled(prod, enabled) },
+                        testTag = "admin_refund_switch_${prod.id}"
+                    )
+                    ProductSourceModeSelector(
+                        selectedMode = ProductSourceMode.fromProduct(prod),
+                        resellEnabled = runtimeConfig.featureResellMode,
+                        myProductEnabled = runtimeConfig.featureMyProductMode,
+                        onSelect = { nextMode ->
+                            if (nextMode != ProductSourceMode.fromProduct(prod)) {
+                                viewModel.checkPendingOrdersForProduct(prod) { check ->
+                                    if (check.hasActiveOrders) {
+                                        pendingModeWarning = Triple(prod, nextMode, check)
+                                    } else {
+                                        viewModel.setProductSourceMode(prod, nextMode)
+                                    }
+                                }
+                            }
+                        },
+                        testTagPrefix = "admin_source_mode_${prod.id}"
+                    )
                 }
             }
         }
@@ -318,6 +377,7 @@ private fun OrderReleaseTab(
     orders: List<OrderEntity>,
     viewModel: MainViewModel
 ) {
+    val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
     var verifyTarget by remember { mutableStateOf<OrderEntity?>(null) }
     var refundTarget by remember { mutableStateOf<OrderEntity?>(null) }
     var latestGeneratedOtp by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -434,8 +494,28 @@ private fun OrderReleaseTab(
                         Button(enabled = report.eligible, onClick = { viewModel.releaseOrderFunds(order) }) {
                             Text("Release Funds")
                         }
-                        TextButton(onClick = { refundTarget = order }) {
-                            Text("Refund/Reverse", color = ErrorRed)
+                        if (runtimeConfig.featureProductRefund) {
+                            TextButton(
+                                onClick = { refundTarget = order },
+                                modifier = Modifier.testTag("order_refund_reverse_btn_${order.id}")
+                            ) {
+                                Text("Refund/Reverse", color = ErrorRed)
+                            }
+                        } else {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .testTag("order_refunds_off_badge_${order.id}")
+                            ) {
+                                Text(
+                                    text = "Refunds OFF",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
                         }
                     }
                 }

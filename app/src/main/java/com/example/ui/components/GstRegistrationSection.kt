@@ -1,6 +1,7 @@
 package com.example.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,6 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import com.example.data.local.SupplierProfileEntity
@@ -30,18 +32,25 @@ import com.example.data.repository.GstValidationResult
 import com.example.ui.theme.*
 
 /**
- * Responsive GST Registration section supporting:
- * 1. Businessman -> mandatory 15-digit GST Number (GSTIN)
- * 2. Student -> mandatory Enrolment ID
+ * Redesigned GST Registration panel (Module 5 — modifies existing section in place, no duplicates):
+ * - Header: "GST Registration" with magenta receipt icon and dynamic subtitle ("Not provided" until saved)
+ * - Category label: "Select Category *" with bordered selection buttons (Businessman | Student)
+ * - All 4 Material outlined fields always displayed in exact order:
+ *     1. GST Holder Name *
+ *     2. GST Number *
+ *     3. Student Name *
+ *     4. Enrolment ID *
+ * - Clean uncluttered layout: no "0/15 characters" counter or standalone helper text in default state;
+ *   inline errors appear only on submit when validation fails.
  */
 @Composable
 fun GstRegistrationCard(
     supplier: SupplierProfileEntity?,
-    onSave: (category: GstUserCategory, gstin: String, enrolmentId: String) -> Unit,
+    onSave: (category: GstUserCategory, holderName: String, gstin: String, enrolmentId: String) -> Unit,
     modifier: Modifier = Modifier,
-    title: String = "GST Number"
+    title: String = "GST Registration"
 ) {
-    val initialCategory = remember(supplier?.hasGst, supplier?.gstin, supplier?.enrolmentId) {
+    val savedCategory = remember(supplier?.hasGst, supplier?.gstin, supplier?.enrolmentId) {
         GstUserCategory.fromSupplier(
             hasGst = supplier?.hasGst ?: true,
             gstin = supplier?.gstin.orEmpty(),
@@ -49,24 +58,59 @@ fun GstRegistrationCard(
         )
     }
 
-    var selectedCategory by remember(initialCategory) { mutableStateOf(initialCategory) }
-    var gstinInput by remember(supplier?.gstin) { mutableStateOf(supplier?.gstin.orEmpty()) }
-    var enrolmentInput by remember(supplier?.enrolmentId) { mutableStateOf(supplier?.enrolmentId.orEmpty()) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var selectedCategory by remember(savedCategory) { mutableStateOf(savedCategory) }
 
-    val summaryText = remember(supplier?.hasGst, supplier?.gstin, supplier?.enrolmentId) {
+    var gstHolderNameInput by remember(supplier?.supplierName, savedCategory) {
+        mutableStateOf(
+            if (savedCategory == GstUserCategory.BUSINESSMAN) supplier?.supplierName.orEmpty() else ""
+        )
+    }
+    var gstinInput by remember(supplier?.gstin) { mutableStateOf(supplier?.gstin.orEmpty()) }
+
+    var studentNameInput by remember(supplier?.supplierName, savedCategory) {
+        mutableStateOf(
+            if (savedCategory == GstUserCategory.STUDENT) supplier?.supplierName.orEmpty() else ""
+        )
+    }
+    var enrolmentInput by remember(supplier?.enrolmentId) { mutableStateOf(supplier?.enrolmentId.orEmpty()) }
+
+    var gstHolderError by remember { mutableStateOf<String?>(null) }
+    var gstNumberError by remember { mutableStateOf<String?>(null) }
+    var studentNameError by remember { mutableStateOf<String?>(null) }
+    var enrolmentError by remember { mutableStateOf<String?>(null) }
+
+    val summaryText = remember(
+        supplier?.hasGst,
+        supplier?.gstin,
+        supplier?.enrolmentId,
+        supplier?.supplierName
+    ) {
         GstRegistrationValidator.formatSummary(
             hasGst = supplier?.hasGst ?: true,
             gstin = supplier?.gstin.orEmpty(),
-            enrolmentId = supplier?.enrolmentId.orEmpty()
+            enrolmentId = supplier?.enrolmentId.orEmpty(),
+            holderName = supplier?.supplierName.orEmpty()
         )
     }
-    val isSaved = summaryText != "Not provided"
+    val isSaved = remember(supplier?.gstin, supplier?.enrolmentId) {
+        supplier?.gstin.orEmpty().isNotBlank() || supplier?.enrolmentId.orEmpty().isNotBlank()
+    }
+
+    val fieldShape = RoundedCornerShape(12.dp)
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = MagentaPrimary,
+        unfocusedBorderColor = CardBorder,
+        focusedLabelColor = MagentaPrimary,
+        cursorColor = MagentaPrimary,
+        errorBorderColor = ErrorRed,
+        errorLabelColor = ErrorRed
+    )
 
     Card(
         colors = CardDefaults.cardColors(containerColor = SurfaceWhite),
         border = BorderStroke(1.dp, CardBorder),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = modifier
             .fillMaxWidth()
             .widthIn(max = 600.dp)
@@ -75,9 +119,10 @@ fun GstRegistrationCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Header
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
@@ -85,8 +130,8 @@ fun GstRegistrationCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(MagentaLightContainer)
                 ) {
                     Icon(
@@ -111,109 +156,196 @@ fun GstRegistrationCard(
                     )
                 }
                 if (isSaved) {
-                    Icon(
-                        imageVector = Icons.Filled.CheckCircle,
-                        contentDescription = "GST details saved",
-                        tint = SuccessGreen,
-                        modifier = Modifier.size(20.dp)
+                    Surface(
+                        color = SuccessContainer,
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, SuccessGreen.copy(alpha = 0.35f))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CheckCircle,
+                                contentDescription = "GST details saved",
+                                tint = SuccessGreen,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Saved",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SuccessGreen
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Category Selection ("Select Category *")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Select Category *",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    GstCategoryOptionButton(
+                        icon = Icons.Outlined.Business,
+                        label = "Businessman",
+                        selected = selectedCategory == GstUserCategory.BUSINESSMAN,
+                        onClick = {
+                            selectedCategory = GstUserCategory.BUSINESSMAN
+                            gstHolderError = null
+                            gstNumberError = null
+                            studentNameError = null
+                            enrolmentError = null
+                        },
+                        modifier = Modifier.weight(1f),
+                        testTag = "gst_category_businessman"
+                    )
+                    GstCategoryOptionButton(
+                        icon = Icons.Outlined.School,
+                        label = "Student",
+                        selected = selectedCategory == GstUserCategory.STUDENT,
+                        onClick = {
+                            selectedCategory = GstUserCategory.STUDENT
+                            gstHolderError = null
+                            gstNumberError = null
+                            studentNameError = null
+                            enrolmentError = null
+                        },
+                        modifier = Modifier.weight(1f),
+                        testTag = "gst_category_student"
                     )
                 }
             }
 
-            Text(
-                text = "Select Category *",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary
+            // All four fields in exact required order (clean Material outlined boxes, no default helper/counters)
+            OutlinedTextField(
+                value = gstHolderNameInput,
+                onValueChange = { raw ->
+                    gstHolderNameInput = GstRegistrationValidator.sanitizeHolderName(raw)
+                    gstHolderError = null
+                },
+                label = { Text("GST Holder Name *") },
+                placeholder = { Text("Enter GST holder name") },
+                isError = gstHolderError != null,
+                supportingText = gstHolderError?.let { err -> { Text(err, color = ErrorRed) } },
+                singleLine = true,
+                shape = fieldShape,
+                colors = fieldColors,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Words,
+                    imeAction = ImeAction.Next
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gst_holder_name_input")
             )
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                GstCategoryOptionCard(
-                    icon = Icons.Outlined.Business,
-                    label = "Businessman",
-                    selected = selectedCategory == GstUserCategory.BUSINESSMAN,
-                    onClick = {
-                        selectedCategory = GstUserCategory.BUSINESSMAN
-                        errorMsg = null
-                    },
-                    modifier = Modifier.weight(1f),
-                    testTag = "gst_category_businessman"
-                )
-                GstCategoryOptionCard(
-                    icon = Icons.Outlined.School,
-                    label = "Student",
-                    selected = selectedCategory == GstUserCategory.STUDENT,
-                    onClick = {
-                        selectedCategory = GstUserCategory.STUDENT
-                        errorMsg = null
-                    },
-                    modifier = Modifier.weight(1f),
-                    testTag = "gst_category_student"
-                )
-            }
+            OutlinedTextField(
+                value = gstinInput,
+                onValueChange = { raw ->
+                    gstinInput = GstRegistrationValidator.normalizeGstin(raw)
+                    gstNumberError = null
+                },
+                label = { Text("GST Number *") },
+                placeholder = { Text("e.g., 19AABCM1234F1Z5") },
+                isError = gstNumberError != null,
+                supportingText = gstNumberError?.let { err -> { Text(err, color = ErrorRed) } },
+                singleLine = true,
+                shape = fieldShape,
+                colors = fieldColors,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Characters,
+                    imeAction = ImeAction.Next
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gst_number_input")
+            )
 
-            AnimatedVisibility(visible = selectedCategory == GstUserCategory.BUSINESSMAN) {
-                OutlinedTextField(
-                    value = gstinInput,
-                    onValueChange = { raw ->
-                        gstinInput = GstRegistrationValidator.normalizeGstin(raw)
-                        errorMsg = null
-                    },
-                    label = { Text("GST Number *") },
-                    placeholder = { Text("e.g., 19AABCM1234F1Z5") },
-                    leadingIcon = { Icon(Icons.Outlined.Receipt, contentDescription = null) },
-                    isError = errorMsg != null,
-                    supportingText = {
-                        Text(
-                            text = errorMsg ?: "${gstinInput.length}/15 characters • Mandatory for registered business owners",
-                            color = if (errorMsg != null) ErrorRed else TextSecondary
-                        )
-                    },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("gst_number_input")
-                )
-            }
+            OutlinedTextField(
+                value = studentNameInput,
+                onValueChange = { raw ->
+                    studentNameInput = GstRegistrationValidator.sanitizeHolderName(raw)
+                    studentNameError = null
+                },
+                label = { Text("Student Name *") },
+                placeholder = { Text("Enter student name") },
+                isError = studentNameError != null,
+                supportingText = studentNameError?.let { err -> { Text(err, color = ErrorRed) } },
+                singleLine = true,
+                shape = fieldShape,
+                colors = fieldColors,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Words,
+                    imeAction = ImeAction.Next
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gst_student_name_input")
+            )
 
-            AnimatedVisibility(visible = selectedCategory == GstUserCategory.STUDENT) {
-                OutlinedTextField(
-                    value = enrolmentInput,
-                    onValueChange = { raw ->
-                        enrolmentInput = GstRegistrationValidator.sanitizeEnrolmentId(raw)
-                        errorMsg = null
-                    },
-                    label = { Text("Enrolment ID *") },
-                    placeholder = { Text("Enter your student Enrolment ID") },
-                    leadingIcon = { Icon(Icons.Outlined.School, contentDescription = null) },
-                    isError = errorMsg != null,
-                    supportingText = {
-                        Text(
-                            text = errorMsg ?: "Mandatory for student accounts (min 4 characters)",
-                            color = if (errorMsg != null) ErrorRed else TextSecondary
-                        )
-                    },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("gst_enrolment_id_input")
-                )
-            }
+            OutlinedTextField(
+                value = enrolmentInput,
+                onValueChange = { raw ->
+                    enrolmentInput = GstRegistrationValidator.sanitizeEnrolmentId(raw)
+                    enrolmentError = null
+                },
+                label = { Text("Enrolment ID *") },
+                placeholder = { Text("Enter enrolment ID") },
+                isError = enrolmentError != null,
+                supportingText = enrolmentError?.let { err -> { Text(err, color = ErrorRed) } },
+                singleLine = true,
+                shape = fieldShape,
+                colors = fieldColors,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Characters,
+                    imeAction = ImeAction.Done
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gst_enrolment_id_input")
+            )
 
             Button(
                 onClick = {
-                    when (val result = GstRegistrationValidator.validate(selectedCategory, gstinInput, enrolmentInput)) {
+                    gstHolderError = null
+                    gstNumberError = null
+                    studentNameError = null
+                    enrolmentError = null
+
+                    val activeName = if (selectedCategory == GstUserCategory.BUSINESSMAN) {
+                        gstHolderNameInput
+                    } else {
+                        studentNameInput
+                    }
+                    when (
+                        val result = GstRegistrationValidator.validateWithRequiredName(
+                            category = selectedCategory,
+                            holderNameInput = activeName,
+                            gstinInput = if (selectedCategory == GstUserCategory.BUSINESSMAN) gstinInput else "",
+                            enrolmentIdInput = if (selectedCategory == GstUserCategory.STUDENT) enrolmentInput else ""
+                        )
+                    ) {
                         is GstValidationResult.Invalid -> {
-                            errorMsg = result.fieldError
+                            if (selectedCategory == GstUserCategory.BUSINESSMAN) {
+                                if (result.field == "name") gstHolderError = result.fieldError
+                                else gstNumberError = result.fieldError
+                            } else {
+                                if (result.field == "name") studentNameError = result.fieldError
+                                else enrolmentError = result.fieldError
+                            }
                         }
                         is GstValidationResult.Valid -> {
-                            errorMsg = null
-                            onSave(result.category, result.gstin, result.enrolmentId)
+                            onSave(result.category, result.holderName, result.gstin, result.enrolmentId)
                         }
                     }
                 },
@@ -224,14 +356,18 @@ fun GstRegistrationCard(
                     .heightIn(min = 48.dp)
                     .testTag("gst_save_btn")
             ) {
-                Text("Save GST Details", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "Save GST Registration",
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }
 }
 
 @Composable
-private fun GstCategoryOptionCard(
+private fun GstCategoryOptionButton(
     icon: ImageVector,
     label: String,
     selected: Boolean,
@@ -239,28 +375,41 @@ private fun GstCategoryOptionCard(
     modifier: Modifier = Modifier,
     testTag: String
 ) {
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) MagentaLightContainer else SurfaceWhite,
+        animationSpec = tween(160),
+        label = "gst_cat_bg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) MagentaPrimary else CardBorder,
+        animationSpec = tween(160),
+        label = "gst_cat_border"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) MagentaPrimary else TextSecondary,
+        animationSpec = tween(160),
+        label = "gst_cat_fg"
+    )
+
     Surface(
-        color = if (selected) MagentaLightContainer else BackgroundSoft,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) MagentaPrimary else CardBorder
-        ),
+        color = bgColor,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor),
         modifier = modifier
-            .heightIn(min = 52.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .testTag(testTag)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = if (selected) MagentaPrimary else TextSecondary,
+                tint = contentColor,
                 modifier = Modifier.size(18.dp)
             )
             Spacer(Modifier.width(6.dp))
@@ -268,7 +417,7 @@ private fun GstCategoryOptionCard(
                 text = label,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                color = if (selected) MagentaPrimary else TextPrimary,
+                color = contentColor,
                 maxLines = 1
             )
         }

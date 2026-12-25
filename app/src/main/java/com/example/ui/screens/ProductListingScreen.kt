@@ -72,6 +72,7 @@ fun ProductListingScreen(
     var stockInput by remember { mutableStateOf("10") }
     var specifications by remember { mutableStateOf("") }
     var tagsInput by remember { mutableStateOf("") }
+    val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
 
     var validationError by remember { mutableStateOf<String?>(null) }
     var permissionGuideText by remember { mutableStateOf<String?>(null) }
@@ -589,6 +590,18 @@ fun ProductListingScreen(
                             ?: productImages.firstOrNull()?.localUri
                         val supplierName = supplierProfile?.businessName?.ifBlank { settings.businessName } ?: settings.businessName
 
+                        val existingDraft = editingDraftId?.let { id -> drafts.find { it.id == id } }
+                        val resolvedMode = when {
+                            existingDraft != null -> existingDraft.sourceMode
+                            runtimeConfig.featureResellMode -> "resell"
+                            runtimeConfig.featureMyProductMode -> "my_product"
+                            else -> "off"
+                        }
+                        val resolvedSourceType = existingDraft?.sourceType
+                            ?: if (resolvedMode == "my_product") "OWN_STOCK" else "DROPSHIP"
+                        val resolvedIsActive = existingDraft?.isActive ?: (resolvedMode != "off")
+                        val resolvedRefundEnabled = existingDraft?.refundEnabled ?: runtimeConfig.featureProductRefund
+
                         viewModel.addOrUpdateProduct(
                             product = ProductEntity(
                                 id = editingDraftId ?: 0L,
@@ -604,7 +617,11 @@ fun ProductListingScreen(
                                 customImageUri = primaryImg,
                                 specifications = specifications.trim(),
                                 tagsCsv = tagsInput.trim(),
-                                isPublicPublished = false
+                                isPublicPublished = false,
+                                sourceType = resolvedSourceType,
+                                isActive = resolvedIsActive,
+                                refundEnabled = resolvedRefundEnabled,
+                                sourceMode = resolvedMode
                             ),
                             attachMediaIds = listingMedia.map { it.id }
                         )
@@ -640,6 +657,18 @@ fun ProductListingScreen(
                                     ?: productImages.firstOrNull()?.localUri
                                 val supplierName = supplierProfile?.businessName?.ifBlank { settings.businessName } ?: settings.businessName
 
+                                val existingDraft = editingDraftId?.let { id -> drafts.find { it.id == id } }
+                                val resolvedMode = when {
+                                    existingDraft != null -> existingDraft.sourceMode
+                                    runtimeConfig.featureResellMode -> "resell"
+                                    runtimeConfig.featureMyProductMode -> "my_product"
+                                    else -> "off"
+                                }
+                                val resolvedSourceType = existingDraft?.sourceType
+                                    ?: if (resolvedMode == "my_product") "OWN_STOCK" else "DROPSHIP"
+                                val resolvedIsActive = existingDraft?.isActive ?: (resolvedMode != "off")
+                                val resolvedRefundEnabled = existingDraft?.refundEnabled ?: runtimeConfig.featureProductRefund
+
                                 viewModel.addOrUpdateProduct(
                                     product = ProductEntity(
                                         id = editingDraftId ?: 0L,
@@ -657,7 +686,11 @@ fun ProductListingScreen(
                                         specifications = specifications.trim(),
                                         tagsCsv = tagsInput.trim(),
                                         isLiveSalePinned = res.pricing.discountPercent > 0,
-                                        isPublicPublished = true
+                                        isPublicPublished = true,
+                                        sourceType = resolvedSourceType,
+                                        isActive = resolvedIsActive,
+                                        refundEnabled = resolvedRefundEnabled,
+                                        sourceMode = resolvedMode
                                     ),
                                     attachMediaIds = listingMedia.map { it.id }
                                 )

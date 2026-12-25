@@ -38,7 +38,7 @@ import kotlinx.coroutines.sync.withLock
         DirectPayoutTransactionEntity::class,
         PricingAuditLogEntity::class
     ],
-    version = 14,
+    version = 15,
     exportSchema = false
 )
 abstract class SubhomDatabase : RoomDatabase() {
@@ -478,6 +478,25 @@ abstract class SubhomDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_14_15 = object : androidx.room.migration.Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `products` ADD COLUMN `refund_enabled` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `products` ADD COLUMN `source_mode` TEXT NOT NULL DEFAULT 'resell'")
+                db.execSQL(
+                    """
+                    UPDATE `products`
+                    SET `source_mode` = CASE
+                        WHEN `is_active` = 0 THEN 'off'
+                        WHEN `source_type` = 'OWN_STOCK' THEN 'my_product'
+                        ELSE 'resell'
+                    END
+                    """.trimIndent()
+                )
+                db.execSQL("ALTER TABLE `orders` ADD COLUMN `refund_enabled_snapshot` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `pricing_audit_logs` ADD COLUMN `actor_user_id` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): SubhomDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -498,7 +517,8 @@ abstract class SubhomDatabase : RoomDatabase() {
                         MIGRATION_10_11,
                         MIGRATION_11_12,
                         MIGRATION_12_13,
-                        MIGRATION_13_14
+                        MIGRATION_13_14,
+                        MIGRATION_14_15
                     )
                     .addCallback(SeedCallback())
                     .build()

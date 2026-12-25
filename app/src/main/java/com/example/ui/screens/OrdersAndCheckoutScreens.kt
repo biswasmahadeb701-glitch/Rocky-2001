@@ -313,6 +313,8 @@ private fun PaymentOptionRow(label: String, selected: Boolean, onSelect: () -> U
 fun OrdersScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
     val orders by viewModel.orders.collectAsStateWithLifecycle()
+    val allProducts by viewModel.allProducts.collectAsStateWithLifecycle()
+    val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     var selectedInvoiceOrder by remember { mutableStateOf<OrderEntity?>(null) }
 
@@ -434,11 +436,34 @@ fun OrdersScreen(viewModel: MainViewModel) {
                                     Text("Track Next", maxLines = 1)
                                 }
                             } else if (ord.orderStatus == "Delivered") {
-                                OutlinedButton(
-                                    onClick = { viewModel.requestReturn(ord) },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Return", maxLines = 1)
+                                val canRefund = com.example.data.repository.RefundEligibilityValidator.canShowReturnButton(
+                                    order = ord,
+                                    allProducts = allProducts,
+                                    globalRefundFeatureEnabled = runtimeConfig.featureProductRefund
+                                )
+                                if (canRefund) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.requestReturn(ord) },
+                                        modifier = Modifier.weight(1f).testTag("order_return_btn_${ord.id}")
+                                    ) {
+                                        Text("Return", maxLines = 1)
+                                    }
+                                } else {
+                                    Surface(
+                                        color = Color(0xFFFEE2E2),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.weight(1f).heightIn(min = 40.dp).testTag("order_non_refundable_${ord.id}")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                            Text(
+                                                "Non-Refundable",
+                                                color = ErrorRed,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

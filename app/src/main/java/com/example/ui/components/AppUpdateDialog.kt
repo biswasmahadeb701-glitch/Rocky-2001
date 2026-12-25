@@ -149,6 +149,18 @@ fun AppUpdateDialogHost(
                             state.remote.releaseNotes.ifBlank { "Performance improvements and bug fixes." },
                             style = MaterialTheme.typography.bodySmall
                         )
+                        Surface(
+                            color = WarningAmber.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, WarningAmber.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = "Manual confirmation required: Nothing is downloaded or installed until you tap \"Confirm Download\".",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
                     }
                 },
                 confirmButton = {
@@ -159,7 +171,7 @@ fun AppUpdateDialogHost(
                     ) {
                         Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Update Now", color = Color.White)
+                        Text("Confirm Download", color = Color.White)
                     }
                 },
                 dismissButton = {

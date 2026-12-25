@@ -71,7 +71,13 @@ class SubhomRepository(
         )
     }
 
-    suspend fun addToCart(product: ProductEntity, variant: String) {
+    suspend fun addToCart(product: ProductEntity, variant: String): Result<Unit> {
+        val mode = ProductSourceMode.fromProduct(product)
+        if (!mode.allowsPurchase) {
+            return Result.failure(
+                IllegalStateException("This product is currently unavailable for purchase (Source Mode: OFF).")
+            )
+        }
         val existing = dao.findCartItem(product.id, variant)
         if (existing != null) {
             dao.updateCartItem(
@@ -95,6 +101,7 @@ class SubhomRepository(
                 )
             )
         }
+        return Result.success(Unit)
     }
 
     suspend fun updateCartQty(item: CartItemEntity, delta: Int) {
@@ -185,7 +192,13 @@ class SubhomRepository(
         product: ProductEntity,
         resellProduct: ResellProductEntity,
         variant: String
-    ) {
+    ): Result<Unit> {
+        val mode = ProductSourceMode.fromProduct(product)
+        if (!mode.allowsPurchase) {
+            return Result.failure(
+                IllegalStateException("This product is currently unavailable for purchase (Source Mode: OFF).")
+            )
+        }
         val existing = dao.findCartItem(product.id, variant)
         if (existing != null) {
             dao.updateCartItem(
@@ -210,6 +223,7 @@ class SubhomRepository(
                 )
             )
         }
+        return Result.success(Unit)
     }
 
     suspend fun placeOrder(
@@ -230,8 +244,23 @@ class SubhomRepository(
             cart.sumOf { it.resellerMarginInr * it.quantity }
         )
 
+        // Block checkout if any cart product has been switched to Source Mode OFF
+        val disabledItems = cart.mapNotNull { item ->
+            val p = allProducts.find { it.id == item.productId }
+            if (p != null && !ProductSourceMode.fromProduct(p).allowsPurchase) p.title else null
+        }
+        if (disabledItems.isNotEmpty()) {
+            throw IllegalStateException(
+                "Cannot place order: ${disabledItems.joinToString(", ")} is unavailable (Source Mode: OFF)."
+            )
+        }
+
         // Aggregate exact BigDecimal PRD pricing snapshots & 3-party revenue shares
         val primaryProduct = cart.firstOrNull()?.let { first -> allProducts.find { it.id == first.productId } }
+        val orderRefundableSnapshot = cart.all { item ->
+            val p = allProducts.find { it.id == item.productId }
+            p?.refundEnabled ?: true
+        }
         val snapSource = ProductSourceType.fromCode(primaryProduct?.sourceType)
         val snapMode = FulfillmentMode.fromCode(primaryProduct?.fulfillmentMode)
         val baseDelivery = if (shippingScope.startsWith("International")) {
@@ -299,7 +328,8 @@ class SubhomRepository(
             resellerEarning = MoneyMath.toDouble(dist.resellerEarning),
             deliveryPartnerEarning = MoneyMath.toDouble(dist.deliveryPartnerEarning),
             paymentReleaseStatus = PaymentReleaseStatus.CONFIRMED.code,
-            deliveryVerificationStatus = DeliveryVerificationStatus.UNVERIFIED.code
+            deliveryVerificationStatus = DeliveryVerificationStatus.UNVERIFIED.code,
+            refundEnabledSnapshot = orderRefundableSnapshot
         )
         dao.insertOrder(order)
 
@@ -412,7 +442,16 @@ class SubhomRepository(
         dao.updateOrder(order.copy(deliveryPartnerName = partnerName))
     }
 
-    suspend fun requestOrderReturn(order: OrderEntity) {
+    suspend fun requestOrderReturn(
+        order: OrderEntity,
+        allProducts: List<ProductEntity>,
+        globalRefundFeatureEnabled: Boolean = true
+    ): Result<Unit> {
+        val linked = PendingOrderDetector.findProductsReferencedByOrder(order, allProducts)
+        when (val check = RefundEligibilityValidator.canRequestRefund(order, linked, globalRefundFeatureEnabled)) {
+            is RefundEligibilityResult.Blocked -> return Result.failure(IllegalStateException(check.reason))
+            RefundEligibilityResult.Eligible -> Unit
+        }
         dao.updateOrder(
             order.copy(
                 orderStatus = "Return Requested",
@@ -424,6 +463,163 @@ class SubhomRepository(
         dao.getResellOrdersByOrderNumber(order.orderNumber).forEach { ro ->
             dao.updateResellOrder(ro.copy(orderStatus = "Return Requested", profitStatus = "CANCELLED"))
         }
+        return Result.success(Unit)
+    }
+
+    suspend fun checkPendingOrdersForProduct(product: ProductEntity): PendingOrderCheckResult {
+        val orders = dao.getAllOrdersList()
+        val resellOrders = dao.getResellOrdersForProduct(product.id)
+        return PendingOrderDetector.detectForProduct(product, orders, resellOrders)
+    }
+
+    suspend fun updateProductRefundEnabled(
+        product: ProductEntity,
+        enabled: Boolean,
+        settings: UserSettingsState,
+        globalRefundFeatureEnabled: Boolean = true,
+        bearerToken: String = ""
+    ): Result<ProductEntity> {
+        val access = ProductRbacPolicy.canMutateProductConfig(
+            isLoggedIn = settings.isLoggedIn,
+            userRole = settings.userRole,
+            ownerAccessEnabled = settings.showWebsiteControlFlag
+        )
+        val actorId = settings.userEmail.ifBlank { settings.userName }.ifBlank { "unknown" }
+        val now = System.currentTimeMillis()
+        if (access is ProductAccessDecision.Denied) {
+            dao.insertPricingAuditLog(
+                PricingAuditLogEntity(
+                    productId = product.id,
+                    productTitle = product.title,
+                    actorRole = settings.userRole.uppercase().ifBlank { "CUSTOMER" },
+                    fieldChanged = "BLOCKED_REFUND_TOGGLE",
+                    oldValue = product.refundEnabled.toString(),
+                    newValue = enabled.toString(),
+                    outcome = "BLOCKED",
+                    notes = access.reason,
+                    createdAtMillis = now,
+                    actorUserId = actorId
+                )
+            )
+            return Result.failure(SecurityException(access.reason))
+        }
+        if (enabled && !globalRefundFeatureEnabled) {
+            return Result.failure(IllegalStateException("Product Refund feature flag is disabled by remote configuration."))
+        }
+        val prev = product.refundEnabled
+        val updated = product.copy(refundEnabled = enabled)
+        dao.updateProduct(updated)
+        dao.insertPricingAuditLog(
+            PricingAuditLogEntity(
+                productId = product.id,
+                productTitle = product.title,
+                actorRole = settings.userRole.uppercase().ifBlank { "OWNER" },
+                fieldChanged = "refund_enabled",
+                oldValue = prev.toString(),
+                newValue = enabled.toString(),
+                outcome = "APPLIED",
+                notes = if (enabled) "Refund workflow enabled" else "Marked Non-Refundable",
+                createdAtMillis = now,
+                actorUserId = actorId
+            )
+        )
+        if (settings.websiteApiBaseUrl.isNotBlank() && bearerToken.isNotBlank()) {
+            val payload = ProductPolicyApiPayloadBuilder.buildRefundToggleJson(
+                productId = product.id,
+                productTitle = product.title,
+                previousValue = prev,
+                newValue = enabled,
+                actorUserId = actorId,
+                actorRole = settings.userRole,
+                timestampMillis = now
+            )
+            com.example.website.WebsiteControlApiClient.pushJsonToAdminApi(
+                baseUrl = settings.websiteApiBaseUrl,
+                endpointPath = "/api/products/${product.id}/refund",
+                bearerToken = bearerToken,
+                jsonBody = payload,
+                method = "PATCH"
+            )
+        }
+        return Result.success(updated)
+    }
+
+    suspend fun updateProductSourceMode(
+        product: ProductEntity,
+        targetMode: ProductSourceMode,
+        settings: UserSettingsState,
+        resellFlagEnabled: Boolean = true,
+        myProductFlagEnabled: Boolean = true,
+        bearerToken: String = ""
+    ): Result<ProductEntity> {
+        val access = ProductRbacPolicy.canMutateProductConfig(
+            isLoggedIn = settings.isLoggedIn,
+            userRole = settings.userRole,
+            ownerAccessEnabled = settings.showWebsiteControlFlag
+        )
+        val actorId = settings.userEmail.ifBlank { settings.userName }.ifBlank { "unknown" }
+        val now = System.currentTimeMillis()
+        val prevMode = ProductSourceMode.fromProduct(product)
+        if (access is ProductAccessDecision.Denied) {
+            dao.insertPricingAuditLog(
+                PricingAuditLogEntity(
+                    productId = product.id,
+                    productTitle = product.title,
+                    actorRole = settings.userRole.uppercase().ifBlank { "CUSTOMER" },
+                    fieldChanged = "BLOCKED_SOURCE_MODE_EDIT",
+                    oldValue = prevMode.code,
+                    newValue = targetMode.code,
+                    outcome = "BLOCKED",
+                    notes = access.reason,
+                    createdAtMillis = now,
+                    actorUserId = actorId
+                )
+            )
+            return Result.failure(SecurityException(access.reason))
+        }
+        val flagCheck = ProductRbacPolicy.isSourceModeAllowedByFlags(targetMode, resellFlagEnabled, myProductFlagEnabled)
+        if (flagCheck is ProductAccessDecision.Denied) {
+            return Result.failure(IllegalStateException(flagCheck.reason))
+        }
+        val updated = product.copy(
+            sourceMode = targetMode.code,
+            sourceType = targetMode.mappedSourceType.code,
+            isActive = targetMode.mappedIsActive
+        )
+        dao.updateProduct(updated)
+        dao.insertPricingAuditLog(
+            PricingAuditLogEntity(
+                productId = product.id,
+                productTitle = product.title,
+                actorRole = settings.userRole.uppercase().ifBlank { "OWNER" },
+                fieldChanged = "source_mode",
+                oldValue = prevMode.code,
+                newValue = targetMode.code,
+                outcome = "APPLIED",
+                notes = "Mutually exclusive source mode updated. Historical orders unchanged.",
+                createdAtMillis = now,
+                actorUserId = actorId
+            )
+        )
+        if (settings.websiteApiBaseUrl.isNotBlank() && bearerToken.isNotBlank()) {
+            val payload = ProductPolicyApiPayloadBuilder.buildSourceModeJson(
+                productId = product.id,
+                productTitle = product.title,
+                previousMode = prevMode,
+                newMode = targetMode,
+                actorUserId = actorId,
+                actorRole = settings.userRole,
+                timestampMillis = now
+            )
+            com.example.website.WebsiteControlApiClient.pushJsonToAdminApi(
+                baseUrl = settings.websiteApiBaseUrl,
+                endpointPath = "/api/products/${product.id}/source-mode",
+                bearerToken = bearerToken,
+                jsonBody = payload,
+                method = "PATCH"
+            )
+        }
+        return Result.success(updated)
     }
 
     suspend fun updateProductCommerceConfig(
@@ -634,8 +830,25 @@ class SubhomRepository(
         order: OrderEntity,
         refundAmount: java.math.BigDecimal,
         reason: String,
-        includeDeliveryAdjustment: Boolean
+        includeDeliveryAdjustment: Boolean,
+        settings: UserSettingsState? = null,
+        globalRefundFeatureEnabled: Boolean = true
     ): Result<OrderEntity> {
+        if (!globalRefundFeatureEnabled) {
+            return Result.failure(
+                IllegalStateException("Product Refund is currently OFF in Settings. Refund requests are disabled.")
+            )
+        }
+        if (settings != null) {
+            val access = ProductRbacPolicy.canMutateProductConfig(
+                isLoggedIn = settings.isLoggedIn,
+                userRole = settings.userRole,
+                ownerAccessEnabled = settings.showWebsiteControlFlag
+            )
+            if (access is ProductAccessDecision.Denied) {
+                return Result.failure(SecurityException(access.reason))
+            }
+        }
         if (refundAmount.compareTo(MoneyMath.ZERO) <= 0) {
             return Result.failure(IllegalArgumentException("Enter a valid refund amount greater than ₹0."))
         }

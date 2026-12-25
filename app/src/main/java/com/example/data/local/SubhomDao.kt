@@ -302,6 +302,12 @@ interface SubhomDao {
     @Query("SELECT * FROM orders WHERE orderNumber = :orderNumber LIMIT 1")
     suspend fun getOrderByNumber(orderNumber: String): OrderEntity?
 
+    @Query("SELECT * FROM orders ORDER BY createdAtMillis DESC")
+    suspend fun getAllOrdersList(): List<OrderEntity>
+
+    @Query("SELECT * FROM resell_orders WHERE productId = :productId ORDER BY createdAtMillis DESC")
+    suspend fun getResellOrdersForProduct(productId: Long): List<ResellOrderEntity>
+
     // Pricing & Source Audit Trail (immutable)
     @Query("SELECT * FROM pricing_audit_logs ORDER BY createdAtMillis DESC, id DESC LIMIT 200")
     fun observePricingAuditLogs(): Flow<List<PricingAuditLogEntity>>

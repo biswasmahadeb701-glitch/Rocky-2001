@@ -51,6 +51,12 @@ enum class SortOption(val label: String) {
     PRICE_HIGH("Price: High to Low")
 }
 
+data class RefundSettingUiState(
+    val isSaving: Boolean = false,
+    val lastSuccessMessage: String? = null,
+    val lastErrorMessage: String? = null
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val db = SubhomDatabase.getInstance(application)
     private val prefs = AppPreferences(application)
@@ -155,6 +161,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _cacheV2Status = MutableStateFlow(com.example.system.CacheVersionManager.readStatus(application))
     val cacheV2Status: StateFlow<com.example.system.CacheVersionManager.CacheStatus> = _cacheV2Status.asStateFlow()
 
+    private val _remoteConfigSyncState = MutableStateFlow<com.example.system.RemoteConfigSyncState>(
+        com.example.system.RemoteConfigSyncState.Idle
+    )
+    val remoteConfigSyncState: StateFlow<com.example.system.RemoteConfigSyncState> = _remoteConfigSyncState.asStateFlow()
+
     val resellDashboardSummary: StateFlow<ResellDashboardSummary> = combine(
         resellProducts,
         resellOrders,
@@ -181,6 +192,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _showUpdateDialog = MutableStateFlow(false)
     val showUpdateDialog: StateFlow<Boolean> = _showUpdateDialog.asStateFlow()
+
+    private val _manualBuildStatus = MutableStateFlow(
+        ManualBuildStatus(
+            stage = ManualBuildStage.PENDING_APPROVAL,
+            pendingChangesSummary = listOf(
+                "Manual update & download control (auto-updates disabled)",
+                "Manual build confirmation workflow with explicit approval",
+                "Product Refund Settings persistence feedback & refund action guards"
+            ),
+            statusMessage = "Pending administrator approval. No build, download, or deployment runs automatically."
+        )
+    )
+    val manualBuildStatus: StateFlow<ManualBuildStatus> = _manualBuildStatus.asStateFlow()
+
+    private val _refundSettingUiState = MutableStateFlow(RefundSettingUiState())
+    val refundSettingUiState: StateFlow<RefundSettingUiState> = _refundSettingUiState.asStateFlow()
+
+    private var manualBuildJob: Job? = null
 
     val healthSnapshot: StateFlow<HealthSnapshot> = AppHealthMonitor.snapshot
 
@@ -299,9 +328,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             runFullVerificationAndSelfHeal("Startup Watchdog")
-            if (currentSettings.autoCheckUpdates) {
-                checkForAppUpdate(manual = false, overrideUrl = currentSettings.updateFeedUrl)
-            }
+            // Automatic update checks/downloads are disabled; updates run strictly via manual admin action.
+            syncRemoteConfig(manual = false)
 
             // Continuous background monitoring & self-healing watchdog loop
             while (true) {
@@ -462,7 +490,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun addToCart(product: ProductEntity, variant: String) {
         viewModelScope.launch(safeExceptionHandler) {
             repo.addToCart(product, variant)
-            emitToast("Added ${product.title} to Cart")
+                .onSuccess {
+                    emitToast("Added ${product.title} to Cart")
+                }
+                .onFailure { err ->
+                    emitToast(err.message ?: "This product is currently unavailable for purchase.")
+                }
         }
     }
 
@@ -530,8 +563,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun requestReturn(order: OrderEntity) {
         viewModelScope.launch(safeExceptionHandler) {
-            repo.requestOrderReturn(order)
-            emitToast("Return & refund requested for ${order.orderNumber}")
+            repo.requestOrderReturn(
+                order = order,
+                allProducts = allProducts.value,
+                globalRefundFeatureEnabled = runtimeConfig.value.featureProductRefund
+            ).onSuccess {
+                emitToast("Return & refund requested for ${order.orderNumber}")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Refund is not eligible for this order.")
+            }
         }
     }
 
@@ -553,10 +593,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         category: com.example.data.repository.GstUserCategory,
         gstin: String,
         enrolmentId: String,
+        holderName: String = "",
         onSaved: (Boolean) -> Unit = {}
     ) {
         viewModelScope.launch(safeExceptionHandler) {
-            when (val result = com.example.data.repository.GstRegistrationValidator.validate(category, gstin, enrolmentId)) {
+            val validation = if (holderName.isNotBlank()) {
+                com.example.data.repository.GstRegistrationValidator.validateWithRequiredName(
+                    category = category,
+                    holderNameInput = holderName,
+                    gstinInput = gstin,
+                    enrolmentIdInput = enrolmentId
+                )
+            } else {
+                com.example.data.repository.GstRegistrationValidator.validate(category, gstin, enrolmentId)
+            }
+            when (val result = validation) {
                 is com.example.data.repository.GstValidationResult.Invalid -> {
                     emitToast(result.fieldError)
                     onSaved(false)
@@ -570,15 +621,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     val updated = existing.copy(
                         hasGst = result.category == com.example.data.repository.GstUserCategory.BUSINESSMAN,
+                        supplierName = result.holderName.ifBlank { existing.supplierName },
                         gstin = result.gstin,
                         enrolmentId = result.enrolmentId,
                         verificationStatus = if (existing.verificationStatus == "Verified") "Verified" else "Saved"
                     )
                     repo.saveSupplierProfile(updated)
                     val label = if (result.category == com.example.data.repository.GstUserCategory.BUSINESSMAN) {
-                        "GST Number saved for Businessman (${result.gstin})"
+                        val who = if (result.holderName.isNotBlank()) "${result.holderName} • " else ""
+                        "GST details saved for Businessman (${who}${result.gstin})"
                     } else {
-                        "Enrolment ID saved for Student (${result.enrolmentId})"
+                        val who = if (result.holderName.isNotBlank()) "${result.holderName} • " else ""
+                        "Enrolment details saved for Student (${who}${result.enrolmentId})"
                     }
                     emitToast(label)
                     onSaved(true)
@@ -1398,7 +1452,99 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAutoCheckUpdates(enabled: Boolean) {
-        viewModelScope.launch(safeExceptionHandler) { prefs.setAutoCheckUpdates(enabled) }
+        viewModelScope.launch(safeExceptionHandler) {
+            prefs.setAutoCheckUpdates(false)
+            if (enabled) {
+                emitToast("Automatic updates are disabled by administrator policy. Use manual update checks.")
+            } else {
+                emitToast("Manual update control active.")
+            }
+        }
+    }
+
+    fun requestBuildApproval(changesSummary: List<String>) {
+        val next = ManualBuildStateMachine.markChangesPending(
+            current = _manualBuildStatus.value,
+            changes = changesSummary
+        )
+        _manualBuildStatus.value = next
+    }
+
+    fun confirmAndStartManualBuild() {
+        val current = _manualBuildStatus.value
+        val confirmed = ManualBuildStateMachine.confirmAndStart(current)
+        if (confirmed == null) {
+            emitToast("A build is already in progress. Duplicate build requests are blocked.")
+            return
+        }
+        val currentSettings = settings.value
+        if (!currentSettings.isLoggedIn) {
+            _manualBuildStatus.value = ManualBuildStateMachine.markFailed(
+                current = current,
+                errorMessage = "Please sign in as administrator before confirming a build."
+            )
+            emitToast("Administrator sign-in required to start a build.")
+            return
+        }
+        val access = com.example.data.repository.ProductRbacPolicy.canMutateProductConfig(
+            isLoggedIn = currentSettings.isLoggedIn,
+            userRole = currentSettings.userRole,
+            ownerAccessEnabled = currentSettings.showWebsiteControlFlag
+        )
+        if (access is com.example.data.repository.ProductAccessDecision.Denied) {
+            _manualBuildStatus.value = ManualBuildStateMachine.markFailed(
+                current = current,
+                errorMessage = access.reason
+            )
+            emitToast(access.reason)
+            return
+        }
+
+        _manualBuildStatus.value = confirmed
+        manualBuildJob?.cancel()
+        manualBuildJob = viewModelScope.launch(safeExceptionHandler) {
+            val ghToken = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedGithubToken)
+            if (ghToken.isBlank()) {
+                _manualBuildStatus.value = ManualBuildStateMachine.markFailed(
+                    current = _manualBuildStatus.value,
+                    errorMessage = "GitHub Actions token is not configured in Website Control Security Settings. Build remains pending until configured or triggered manually."
+                )
+                emitToast("Build dispatch requires a GitHub Actions token.")
+                return@launch
+            }
+            _manualBuildStatus.value = ManualBuildStateMachine.markBuilding(
+                current = _manualBuildStatus.value,
+                message = "Dispatching approved workflow 'build-apk.yml' on main...",
+                progressPercent = 40
+            )
+            val res = com.example.website.WebsiteControlApiClient.dispatchGithubWorkflow(
+                owner = currentSettings.githubRepoOwner,
+                repo = currentSettings.githubRepoName,
+                workflowFile = "build-apk.yml",
+                ref = "main",
+                token = ghToken
+            )
+            if (res.success) {
+                _manualBuildStatus.value = ManualBuildStateMachine.markCompleted(
+                    current = _manualBuildStatus.value,
+                    message = "Approved build workflow dispatched to GitHub Actions (HTTP ${res.statusCode}). Download only after manually reviewing the release."
+                )
+                emitToast("Build workflow dispatched.")
+            } else {
+                _manualBuildStatus.value = ManualBuildStateMachine.markFailed(
+                    current = _manualBuildStatus.value,
+                    errorMessage = res.message
+                )
+                emitToast("Build dispatch failed: ${res.message}")
+            }
+        }
+    }
+
+    fun cancelManualBuild() {
+        manualBuildJob?.cancel()
+        manualBuildJob = null
+        _manualBuildStatus.value = ManualBuildStateMachine.cancel(_manualBuildStatus.value)
+        emitToast("Build cancelled. No update or download was started.")
     }
 
     fun getAppSigningFingerprint(): String {
@@ -1729,7 +1875,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         includeDeliveryAdjustment: Boolean
     ) {
         viewModelScope.launch(safeExceptionHandler) {
-            repo.processPartialOrFullRefund(order, refundAmount, reason, includeDeliveryAdjustment)
+            repo.processPartialOrFullRefund(
+                order = order,
+                refundAmount = refundAmount,
+                reason = reason,
+                includeDeliveryAdjustment = includeDeliveryAdjustment,
+                settings = settings.value,
+                globalRefundFeatureEnabled = runtimeConfig.value.featureProductRefund
+            )
                 .onSuccess {
                     emitToast("Refund reversal recorded in ledger for ${order.orderNumber}.")
                 }.onFailure { err ->
@@ -1755,5 +1908,335 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshCacheV2Pricing(reason: String = "Manual cache_v2 refresh") {
         _cacheV2Status.value = com.example.system.CacheVersionManager.invalidatePricingCache(getApplication(), reason)
         emitToast("cache_v2 refreshed. Permanent ledger & order history preserved.")
+    }
+
+    // --- Modules 1, 2, 3 & 4: Per-Product Refund Toggle, 3-State Source Mode & Live Remote Config Sync ---
+
+    fun setProductRefundEnabled(product: ProductEntity, enabled: Boolean) {
+        val currentSettings = settings.value
+        viewModelScope.launch(safeExceptionHandler) {
+            val token = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedApiToken)
+            repo.updateProductRefundEnabled(
+                product = product,
+                enabled = enabled,
+                settings = currentSettings,
+                globalRefundFeatureEnabled = runtimeConfig.value.featureProductRefund,
+                bearerToken = token
+            ).onSuccess {
+                val label = if (enabled) "ON (Refundable)" else "OFF (Non-Refundable)"
+                emitToast("${product.title}: Product Refund set to $label")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Unable to update refund setting.")
+            }
+        }
+    }
+
+    fun checkPendingOrdersForProduct(
+        product: ProductEntity,
+        onResult: (com.example.data.repository.PendingOrderCheckResult) -> Unit
+    ) {
+        viewModelScope.launch(safeExceptionHandler) {
+            val check = repo.checkPendingOrdersForProduct(product)
+            onResult(check)
+        }
+    }
+
+    fun setProductSourceMode(
+        product: ProductEntity,
+        targetMode: com.example.data.repository.ProductSourceMode
+    ) {
+        val currentSettings = settings.value
+        val cfg = runtimeConfig.value
+        viewModelScope.launch(safeExceptionHandler) {
+            val token = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedApiToken)
+            repo.updateProductSourceMode(
+                product = product,
+                targetMode = targetMode,
+                settings = currentSettings,
+                resellFlagEnabled = cfg.featureResellMode,
+                myProductFlagEnabled = cfg.featureMyProductMode,
+                bearerToken = token
+            ).onSuccess {
+                _cacheV2Status.value = com.example.system.CacheVersionManager.invalidatePricingCache(
+                    getApplication(),
+                    "Source mode changed to ${targetMode.code} for ${product.title}"
+                )
+                emitToast("${product.title}: Source Mode set to ${targetMode.label}")
+            }.onFailure { err ->
+                emitToast(err.message ?: "Unable to update source mode.")
+            }
+        }
+    }
+
+    fun setFeatureMyProductMode(enabled: Boolean) {
+        updateRuntimeConfigFlag(
+            label = "My Product",
+            flagKey = "feature_my_product_mode",
+            sourceArea = "Account",
+            enabled = enabled
+        ) { prev, next -> prev.copy(featureMyProductMode = next) }
+    }
+
+    fun setFeatureResellMode(enabled: Boolean) {
+        updateRuntimeConfigFlag(
+            label = "Resell Product",
+            flagKey = "feature_resell_mode",
+            sourceArea = "Account",
+            enabled = enabled
+        ) { prev, next -> prev.copy(featureResellMode = next) }
+    }
+
+    fun clearRefundSettingFeedback() {
+        _refundSettingUiState.value = _refundSettingUiState.value.copy(
+            lastSuccessMessage = null,
+            lastErrorMessage = null
+        )
+    }
+
+    fun setFeatureProductRefundEnabled(enabled: Boolean) {
+        if (_refundSettingUiState.value.isSaving) {
+            emitToast("Please wait — saving Product Refund setting...")
+            return
+        }
+        val currentSettings = settings.value
+        if (!currentSettings.isLoggedIn) {
+            _refundSettingUiState.value = RefundSettingUiState(
+                isSaving = false,
+                lastErrorMessage = "Please sign in to change Product Refund settings."
+            )
+            emitToast("Please sign in to change Product Refund settings.")
+            return
+        }
+        val access = com.example.data.repository.ProductRbacPolicy.canMutateProductConfig(
+            isLoggedIn = currentSettings.isLoggedIn,
+            userRole = currentSettings.userRole,
+            ownerAccessEnabled = currentSettings.showWebsiteControlFlag
+        )
+        if (access is com.example.data.repository.ProductAccessDecision.Denied) {
+            _refundSettingUiState.value = RefundSettingUiState(
+                isSaving = false,
+                lastErrorMessage = access.reason
+            )
+            emitToast(access.reason)
+            return
+        }
+
+        viewModelScope.launch(safeExceptionHandler) {
+            _refundSettingUiState.value = RefundSettingUiState(isSaving = true)
+            val previous = RuntimeAppConfig.fromJson(currentSettings.runtimeConfigJson)
+            val updatedDraft = previous.copy(featureProductRefund = enabled)
+            val nextConfig = com.example.system.RemoteConfigSyncManager.buildAdminPublishedConfig(previous, updatedDraft)
+            val json = nextConfig.toJson()
+            val token = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedApiToken)
+            val hasRemoteApi = currentSettings.websiteApiBaseUrl.isNotBlank() && token.isNotBlank()
+
+            if (hasRemoteApi) {
+                val res = com.example.website.WebsiteControlApiClient.pushJsonToAdminApi(
+                    baseUrl = currentSettings.websiteApiBaseUrl,
+                    endpointPath = "/api/config/remote",
+                    bearerToken = token,
+                    jsonBody = json,
+                    method = "PUT"
+                )
+                if (!res.success) {
+                    _refundSettingUiState.value = RefundSettingUiState(
+                        isSaving = false,
+                        lastErrorMessage = "Could not save to backend (${res.message}). Previous state retained."
+                    )
+                    emitToast("Product Refund update failed — previous state retained.")
+                    return@launch
+                }
+            }
+
+            // Persist locally only after backend confirmation (or immediately when operating in local-only mode)
+            prefs.setRuntimeConfigJson(json)
+            repo.saveConfigCheckpoint(
+                summary = "Product Refund set to ${if (enabled) "ON" else "OFF"} (Settings)",
+                commandText = "feature_product_refund=$enabled at ${nextConfig.updatedAt}",
+                configJson = json,
+                verifiedPassed = true
+            )
+            _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.Synced(
+                version = nextConfig.configVersion,
+                updatedAt = nextConfig.updatedAt,
+                sourceLabel = if (hasRemoteApi) "Live CMS" else "Local Cache"
+            )
+            val statusLabel = if (enabled) "ON" else "OFF"
+            val msg = if (hasRemoteApi) {
+                "Product Refund saved as $statusLabel and confirmed by backend (v${nextConfig.configVersion})."
+            } else {
+                "Product Refund saved locally as $statusLabel (v${nextConfig.configVersion}). Connect HTTPS API to sync with server."
+            }
+            _refundSettingUiState.value = RefundSettingUiState(
+                isSaving = false,
+                lastSuccessMessage = msg
+            )
+            emitToast("Product Refund: $statusLabel")
+        }
+    }
+
+    private fun updateRuntimeConfigFlag(
+        label: String,
+        flagKey: String,
+        sourceArea: String,
+        enabled: Boolean,
+        mutate: (RuntimeAppConfig, Boolean) -> RuntimeAppConfig
+    ) {
+        val currentSettings = settings.value
+        if (!currentSettings.isLoggedIn) {
+            emitToast("Please sign in to change $label settings.")
+            return
+        }
+        viewModelScope.launch(safeExceptionHandler) {
+            val previous = RuntimeAppConfig.fromJson(currentSettings.runtimeConfigJson)
+            val updatedDraft = mutate(previous, enabled)
+            val nextConfig = com.example.system.RemoteConfigSyncManager.buildAdminPublishedConfig(previous, updatedDraft)
+            val json = nextConfig.toJson()
+            prefs.setRuntimeConfigJson(json)
+            repo.saveConfigCheckpoint(
+                summary = "$label set to ${if (enabled) "ON" else "OFF"} ($sourceArea)",
+                commandText = "$flagKey=$enabled at ${nextConfig.updatedAt}",
+                configJson = json,
+                verifiedPassed = true
+            )
+            val token = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedApiToken)
+            var syncNote = "Saved locally"
+            if (currentSettings.websiteApiBaseUrl.isNotBlank() && token.isNotBlank()) {
+                val res = com.example.website.WebsiteControlApiClient.pushJsonToAdminApi(
+                    baseUrl = currentSettings.websiteApiBaseUrl,
+                    endpointPath = "/api/config/remote",
+                    bearerToken = token,
+                    jsonBody = json,
+                    method = "PUT"
+                )
+                syncNote = if (res.success) "Synced to server" else "Saved locally (sync pending)"
+            }
+            _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.Synced(
+                version = nextConfig.configVersion,
+                updatedAt = nextConfig.updatedAt,
+                sourceLabel = if (syncNote == "Synced to server") "Live CMS" else "Local Cache"
+            )
+            emitToast("$label: ${if (enabled) "ON" else "OFF"} • $syncNote")
+        }
+    }
+
+    fun syncRemoteConfig(manual: Boolean = false) {
+        val currentSettings = settings.value
+        val localConfig = RuntimeAppConfig.fromJson(currentSettings.runtimeConfigJson)
+        val baseUrl = currentSettings.websiteApiBaseUrl.trim()
+        if (baseUrl.isBlank()) {
+            _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.Synced(
+                version = localConfig.configVersion,
+                updatedAt = localConfig.updatedAt,
+                sourceLabel = "Local Cache"
+            )
+            if (manual) {
+                emitToast("Using local config v${localConfig.configVersion}. Connect HTTPS API in Website Control for cloud sync.")
+            }
+            return
+        }
+        viewModelScope.launch(safeExceptionHandler) {
+            _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.Syncing
+            val token = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedApiToken)
+            val fetchRes = com.example.system.RemoteConfigSyncManager.fetchRemoteConfigJson(baseUrl, token)
+            fetchRes.onSuccess { rawJson ->
+                when (
+                    val eval = com.example.system.RemoteConfigSyncManager.evaluateRemotePayload(
+                        rawJson = rawJson,
+                        localConfig = localConfig,
+                        appVersionCode = BuildConfig.VERSION_CODE
+                    )
+                ) {
+                    is com.example.system.RemoteConfigEvaluation.ApplyUpdate -> {
+                        val newJson = eval.config.toJson()
+                        prefs.setRuntimeConfigJson(newJson)
+                        repo.saveConfigCheckpoint(
+                            summary = "Remote Config Sync v${eval.config.configVersion}",
+                            commandText = "Synced from HTTPS CMS",
+                            configJson = newJson,
+                            verifiedPassed = true
+                        )
+                        _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.Synced(
+                            version = eval.config.configVersion,
+                            updatedAt = eval.config.updatedAt,
+                            sourceLabel = "Live CMS"
+                        )
+                        emitToast("Live configuration updated to v${eval.config.configVersion}")
+                    }
+                    is com.example.system.RemoteConfigEvaluation.UpToDate -> {
+                        _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.Synced(
+                            version = eval.currentVersion,
+                            updatedAt = localConfig.updatedAt,
+                            sourceLabel = "Live CMS"
+                        )
+                        if (manual) emitToast("Configuration is up to date (v${eval.currentVersion}).")
+                    }
+                    is com.example.system.RemoteConfigEvaluation.Rejected -> {
+                        _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.OfflineFallback(
+                            cachedVersion = localConfig.configVersion,
+                            reason = eval.reason
+                        )
+                        if (manual) emitToast(eval.reason)
+                    }
+                }
+            }.onFailure { err ->
+                val reason = err.message ?: "Network unavailable"
+                _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.OfflineFallback(
+                    cachedVersion = localConfig.configVersion,
+                    reason = reason
+                )
+                if (manual) emitToast("Offline fallback (v${localConfig.configVersion}): $reason")
+            }
+        }
+    }
+
+    fun publishRemoteConfigFromAdmin(nextDraft: RuntimeAppConfig) {
+        val currentSettings = settings.value
+        val access = com.example.data.repository.ProductRbacPolicy.canMutateProductConfig(
+            isLoggedIn = currentSettings.isLoggedIn,
+            userRole = currentSettings.userRole,
+            ownerAccessEnabled = currentSettings.showWebsiteControlFlag
+        )
+        if (access is com.example.data.repository.ProductAccessDecision.Denied) {
+            emitToast(access.reason)
+            return
+        }
+        viewModelScope.launch(safeExceptionHandler) {
+            val previous = RuntimeAppConfig.fromJson(currentSettings.runtimeConfigJson)
+            val published = com.example.system.RemoteConfigSyncManager.buildAdminPublishedConfig(previous, nextDraft)
+            when (val valid = com.example.system.RuntimeConfigValidator.validate(published)) {
+                is com.example.system.ConfigValidationResult.Invalid -> {
+                    emitToast(valid.reasons.joinToString("; "))
+                    return@launch
+                }
+                com.example.system.ConfigValidationResult.Valid -> Unit
+            }
+            val json = published.toJson()
+            prefs.setRuntimeConfigJson(json)
+            repo.saveConfigCheckpoint(
+                summary = "Admin Published Config v${published.configVersion}",
+                commandText = "Published at ${published.updatedAt}",
+                configJson = json,
+                verifiedPassed = true
+            )
+            val token = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedApiToken)
+            var sourceLabel = "Local Cache"
+            if (currentSettings.websiteApiBaseUrl.isNotBlank() && token.isNotBlank()) {
+                val res = com.example.website.WebsiteControlApiClient.pushJsonToAdminApi(
+                    baseUrl = currentSettings.websiteApiBaseUrl,
+                    endpointPath = "/api/config/remote",
+                    bearerToken = token,
+                    jsonBody = json,
+                    method = "PUT"
+                )
+                if (res.success) sourceLabel = "Live CMS"
+            }
+            _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.Synced(
+                version = published.configVersion,
+                updatedAt = published.updatedAt,
+                sourceLabel = sourceLabel
+            )
+            emitToast("Published config v${published.configVersion} ($sourceLabel)")
+        }
     }
 }
