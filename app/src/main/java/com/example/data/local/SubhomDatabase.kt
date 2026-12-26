@@ -36,15 +36,23 @@ import kotlinx.coroutines.sync.withLock
         AdminUserEntity::class,
         ResellerBankDetailsEntity::class,
         DirectPayoutTransactionEntity::class,
-        PricingAuditLogEntity::class
+        PricingAuditLogEntity::class,
+        com.example.gstsplit.BusinessProfileEntity::class,
+        com.example.gstsplit.StudentProfileEntity::class,
+        com.example.gstsplit.SalesRecordEntity::class,
+        com.example.gstsplit.PayoutCommissionLogEntity::class,
+        com.example.gstsplit.GstBillEntity::class,
+        com.example.voicelock.EmergencyLockStateEntity::class
     ],
-    version = 15,
+    version = 17,
     exportSchema = false
 )
 abstract class SubhomDatabase : RoomDatabase() {
     abstract fun subhomDao(): SubhomDao
     abstract fun productDao(): ProductDao
     abstract fun websiteControlDao(): WebsiteControlDao
+    abstract fun splitDao(): com.example.gstsplit.SplitDao
+    abstract fun emergencyLockDao(): com.example.voicelock.EmergencyLockDao
 
     companion object {
         @Volatile
@@ -497,6 +505,150 @@ abstract class SubhomDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_15_16 = object : androidx.room.migration.Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `business_profiles` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `user_id` TEXT NOT NULL,
+                        `gst_holder_name` TEXT NOT NULL,
+                        `gst_number` TEXT NOT NULL,
+                        `profile_type` TEXT NOT NULL,
+                        `gst_status` TEXT NOT NULL,
+                        `config_version` INTEGER NOT NULL,
+                        `created_at_millis` INTEGER NOT NULL,
+                        `updated_at_millis` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_business_profiles_user_id` ON `business_profiles` (`user_id`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `student_profiles` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `user_id` TEXT NOT NULL,
+                        `student_name` TEXT NOT NULL,
+                        `enrolment_id` TEXT NOT NULL,
+                        `profile_type` TEXT NOT NULL,
+                        `config_version` INTEGER NOT NULL,
+                        `created_at_millis` INTEGER NOT NULL,
+                        `updated_at_millis` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_student_profiles_user_id` ON `student_profiles` (`user_id`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sales_records` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `record_key` TEXT NOT NULL,
+                        `user_id` TEXT NOT NULL,
+                        `user_name` TEXT NOT NULL,
+                        `profile_type` TEXT NOT NULL,
+                        `sale_category` TEXT NOT NULL,
+                        `buyer_type` TEXT NOT NULL,
+                        `buyer_gstin` TEXT NOT NULL,
+                        `order_number` TEXT NOT NULL,
+                        `invoice_type` TEXT NOT NULL,
+                        `invoice_number` TEXT NOT NULL,
+                        `taxable_amount_inr` REAL NOT NULL,
+                        `gst_rate_percent` INTEGER NOT NULL,
+                        `gst_amount_inr` REAL NOT NULL,
+                        `tcs_amount_inr` REAL NOT NULL,
+                        `discount_amount_inr` REAL NOT NULL,
+                        `total_amount_inr` REAL NOT NULL,
+                        `business_gst_active` INTEGER NOT NULL,
+                        `month_key` TEXT NOT NULL,
+                        `created_at_millis` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_sales_records_record_key` ON `sales_records` (`record_key`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sales_records_month_key` ON `sales_records` (`month_key`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_sales_records_profile_type` ON `sales_records` (`profile_type`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `payout_commission_logs` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `record_key` TEXT NOT NULL,
+                        `user_id` TEXT NOT NULL,
+                        `user_name` TEXT NOT NULL,
+                        `profile_type` TEXT NOT NULL,
+                        `log_category` TEXT NOT NULL,
+                        `order_number` TEXT NOT NULL,
+                        `gross_amount_inr` REAL NOT NULL,
+                        `commission_inr` REAL NOT NULL,
+                        `margin_inr` REAL NOT NULL,
+                        `gst_on_commission_inr` REAL NOT NULL,
+                        `tcs_amount_inr` REAL NOT NULL,
+                        `net_payout_inr` REAL NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `month_key` TEXT NOT NULL,
+                        `created_at_millis` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_payout_commission_logs_record_key` ON `payout_commission_logs` (`record_key`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_payout_commission_logs_month_key` ON `payout_commission_logs` (`month_key`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_payout_commission_logs_profile_type` ON `payout_commission_logs` (`profile_type`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `gst_bills` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `bill_number` TEXT NOT NULL,
+                        `order_number` TEXT NOT NULL,
+                        `user_id` TEXT NOT NULL,
+                        `user_name` TEXT NOT NULL,
+                        `profile_type` TEXT NOT NULL,
+                        `bill_type` TEXT NOT NULL,
+                        `seller_gstin` TEXT NOT NULL,
+                        `buyer_type` TEXT NOT NULL,
+                        `buyer_gstin` TEXT NOT NULL,
+                        `taxable_amount_inr` REAL NOT NULL,
+                        `gst_amount_inr` REAL NOT NULL,
+                        `tcs_amount_inr` REAL NOT NULL,
+                        `total_amount_inr` REAL NOT NULL,
+                        `month_key` TEXT NOT NULL,
+                        `created_at_millis` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_gst_bills_bill_number` ON `gst_bills` (`bill_number`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_gst_bills_month_key` ON `gst_bills` (`month_key`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_gst_bills_profile_type` ON `gst_bills` (`profile_type`)")
+            }
+        }
+
+        val MIGRATION_16_17 = object : androidx.room.migration.Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `emergency_lock_state` (
+                        `singleton_id` INTEGER NOT NULL PRIMARY KEY,
+                        `owner_verification_locked` INTEGER NOT NULL,
+                        `owner_verification_expires_at_ms` INTEGER NOT NULL,
+                        `website_control_locked` INTEGER NOT NULL,
+                        `website_control_expires_at_ms` INTEGER NOT NULL,
+                        `duration_days` INTEGER NOT NULL,
+                        `activated_at_ms` INTEGER NOT NULL,
+                        `triggered_by_phrase_hash` TEXT NOT NULL,
+                        `activated_by_owner_email` TEXT NOT NULL,
+                        `server_clock_offset_ms` INTEGER NOT NULL,
+                        `last_synced_at_ms` INTEGER NOT NULL,
+                        `sync_source` TEXT NOT NULL,
+                        `voice_profile_enrolled` INTEGER NOT NULL,
+                        `voice_profile_hash` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): SubhomDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -518,7 +670,9 @@ abstract class SubhomDatabase : RoomDatabase() {
                         MIGRATION_11_12,
                         MIGRATION_12_13,
                         MIGRATION_13_14,
-                        MIGRATION_14_15
+                        MIGRATION_14_15,
+                        MIGRATION_15_16,
+                        MIGRATION_16_17
                     )
                     .addCallback(SeedCallback())
                     .build()

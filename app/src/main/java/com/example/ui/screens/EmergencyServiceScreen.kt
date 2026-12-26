@@ -32,6 +32,8 @@ import com.example.BuildConfig
 import com.example.emergency.*
 import com.example.ui.theme.*
 import com.example.util.DeviceActions
+import com.example.voicelock.EmergencyVoiceLockOwnerPanel
+import com.example.voicelock.EmergencyVoiceLockPolicy
 import com.example.website.InputSanitizer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,6 +53,9 @@ fun EmergencyServiceScreen(
     val session by emergencyVm.effectiveSession.collectAsStateWithLifecycle()
     val operatingMode by emergencyVm.operatingMode.collectAsStateWithLifecycle()
     val ui by emergencyVm.uiState.collectAsStateWithLifecycle()
+    val stepUpState by emergencyVm.ownerStepUpState.collectAsStateWithLifecycle()
+    val privateVoiceLock by emergencyVm.privateVoiceLockState.collectAsStateWithLifecycle()
+    val isWebsiteControlLocked = EmergencyVoiceLockPolicy.isWebsiteControlLocked(privateVoiceLock)
 
     val biometricSupported = remember(context) { EmergencyBiometricHelper.isBiometricSupported(context) }
     val dateFmt = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
@@ -58,7 +63,7 @@ fun EmergencyServiceScreen(
     var showForgotDialog by remember { mutableStateOf(false) }
     var forgotEmail by remember { mutableStateOf("") }
     var pendingCamPhotoUri by remember { mutableStateOf<Uri?>(null) }
-    // 0 = regular profile upload, 1 = owner face/photo verify, 2 = reference photo replacement
+    // 0 = regular profile upload, 1 = owner face/photo verify, 2 = reference photo replacement, 3 = owner step-up LIVE camera ONLY
     var pendingPhotoAction by remember { mutableIntStateOf(0) }
     var pendingReplaceNotes by remember { mutableStateOf("") }
 
@@ -68,6 +73,7 @@ fun EmergencyServiceScreen(
     var transferNotes by remember { mutableStateOf("") }
 
     // Play-policy compliant zero-permission Android Photo Picker for Gallery selection
+    // Never routed to pendingPhotoAction == 3 (Owner step-up requires fresh live camera capture only).
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -79,6 +85,7 @@ fun EmergencyServiceScreen(
             when (action) {
                 1 -> emergencyVm.verifyOwnerPhoto(uri)
                 2 -> emergencyVm.replaceOwnerReferencePhoto(uri, notes, "GALLERY_UPLOAD")
+                3 -> emergencyVm.cancelAndResetOwnerStepUp()
                 else -> emergencyVm.uploadProfilePhoto(uri)
             }
         }
@@ -97,6 +104,7 @@ fun EmergencyServiceScreen(
             when (action) {
                 1 -> emergencyVm.verifyOwnerPhoto(captured)
                 2 -> emergencyVm.replaceOwnerReferencePhoto(captured, notes, "LIVE_CAMERA")
+                3 -> emergencyVm.submitOwnerStepUpLivePhoto(captured)
                 else -> emergencyVm.uploadProfilePhoto(captured)
             }
         }
@@ -345,6 +353,24 @@ fun EmergencyServiceScreen(
                         onSignInWithPasswordInstead = { emergencyVm.logoutAndRevokeToken() }
                     )
                 }
+            } else if (stepUpState.isAwaitingStepUp) {
+                item {
+                    EmergencyOwnerStepUpCard(
+                        stepUpState = stepUpState,
+                        biometricSupported = biometricSupported,
+                        isBusy = ui.isBusy,
+                        onCaptureLivePhotograph = {
+                            pendingPhotoAction = 3
+                            camPermLauncher.launch(Manifest.permission.CAMERA)
+                        },
+                        onRunBiometricVerification = {
+                            emergencyVm.launchOwnerStepUpBiometric()
+                        },
+                        onCancelAndReset = {
+                            emergencyVm.cancelAndResetOwnerStepUp()
+                        }
+                    )
+                }
             } else if (!session.isActiveSession()) {
                 item {
                     EmergencyBusinessAuthCard(
@@ -358,9 +384,6 @@ fun EmergencyServiceScreen(
                             showForgotDialog = true
                         }
                     )
-                }
-                item {
-                    EmergencyLockedOwnerSecurityCard()
                 }
             } else {
                 // Authenticated Profile & Photo Upload Card
@@ -526,12 +549,8 @@ fun EmergencyServiceScreen(
                     }
                 }
 
-                // Show locked overview to Public Users; require full multi-factor identity gate for Owner controls.
-                if (!session.isVerifiedOwner()) {
-                    item {
-                        EmergencyLockedOwnerSecurityCard()
-                    }
-                } else if (!session.isFullyVerifiedOwner()) {
+                // Hide Owner Verification Controls completely for Public Users; only verified Owner sessions see step-up/owner controls.
+                if (session.isVerifiedOwner() && !session.isFullyVerifiedOwner()) {
                     item {
                         EmergencyOwnerIdentityGateCard(
                             credentialsVerified = session.isCredentialsVerified(),
@@ -558,7 +577,7 @@ fun EmergencyServiceScreen(
                             }
                         )
                     }
-                } else {
+                } else if (session.isFullyVerifiedOwner()) {
                     item {
                         EmergencyOwnerPhotoReplacementCard(
                             stepUpVerified = ui.photoReplacementStepUpVerified,
@@ -607,8 +626,12 @@ fun EmergencyServiceScreen(
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("emergency_sync_website_btn")
                                 ) { Text("Sync Business Name to Website Webhook", color = Color.White) }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                    OutlinedButton(onClick = onOpenWebsiteControl, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
-                                        Text("Hosting & Alerts", maxLines = 1)
+                                    OutlinedButton(
+                                        onClick = onOpenWebsiteControl,
+                                        enabled = !isWebsiteControlLocked,
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                                    ) {
+                                        Text(if (isWebsiteControlLocked) "Locked" else "Hosting & Alerts", maxLines = 1)
                                     }
                                     OutlinedButton(onClick = onOpenCommerceControl, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                                         Text("Commissions", maxLines = 1)
@@ -616,6 +639,20 @@ fun EmergencyServiceScreen(
                                 }
                             }
                         }
+                    }
+
+                    // Hidden Voice Recording & Emergency Voice Lock Dashboard (VISIBLE TO VERIFIED OWNER ONLY)
+                    item {
+                        EmergencyVoiceLockOwnerPanel(
+                            lockState = privateVoiceLock,
+                            isBusy = ui.isBusy,
+                            onSyncStatus = { emergencyVm.refreshOwnerVoiceLockStatus() },
+                            onEnrollVoiceTranscript = { transcripts -> emergencyVm.enrollOwnerVoice(transcripts) },
+                            onActivateWithVoiceTranscript = { transcripts, duration ->
+                                emergencyVm.activateEmergencyVoiceLock(transcripts, duration)
+                            },
+                            onDeactivateConfirmed = { confirm -> emergencyVm.deactivateEmergencyVoiceLock(confirm) }
+                        )
                     }
 
                     item {

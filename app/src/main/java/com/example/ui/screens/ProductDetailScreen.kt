@@ -49,6 +49,12 @@ fun ProductDetailScreen(
     val productMedia by viewModel.observeProductMedia(productId).collectAsStateWithLifecycle(initialValue = emptyList())
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
+    val splitConfig by viewModel.splitTaxConfig.collectAsStateWithLifecycle()
+    val adminUnlocked by viewModel.adminController.adminUnlocked.collectAsStateWithLifecycle()
+    val hideUserBills = com.example.gstsplit.SplitAccessGuard.shouldHideBillsForCaller(
+        role = com.example.gstsplit.SplitAccessRole.fromSession(adminUnlocked, settings.userRole),
+        config = splitConfig
+    )
     val lang = settings.languageCode
 
     val currentProduct = product
@@ -244,7 +250,7 @@ fun ProductDetailScreen(
                             Text(" (${currentProduct.reviewCount} ratings)", color = TextSecondary, fontSize = 12.sp)
                         }
                     }
-                    if (currentProduct.supplierGstVerified) {
+                    if (currentProduct.supplierGstVerified && !hideUserBills) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Verified, contentDescription = null, tint = MagentaPrimary, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))

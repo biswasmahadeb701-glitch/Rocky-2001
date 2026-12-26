@@ -222,8 +222,71 @@ class EmergencyServiceUnitTest {
         assertTrue(EmergencyAuthValidator.validatePinOrOtp("12") is EmergencyValidationResult.Invalid)
         assertTrue(EmergencyAuthValidator.validatePinOrOtp("12ab") is EmergencyValidationResult.Invalid)
         assertTrue(EmergencyAuthValidator.validatePinOrOtp("123456789") is EmergencyValidationResult.Invalid)
+    }
 
-        assertEquals("1000022437.png", EmergencySecurityPolicy.OWNER_REFERENCE_IMAGE_NAME)
-        assertEquals("Shubha Ranjan Goswami", EmergencySecurityPolicy.APPROVED_OWNER_NAME)
+    @Test
+    fun loginOutcomeParser_enforcesTwoStageOwnerStepUpAndPublicFailClosed() {
+        val now = System.currentTimeMillis()
+        val future = now + 120_000L
+
+        // Public login response with attacker-injected permissions => PUBLIC_USER with empty permissions
+        val publicJson = """
+            {"role":"public","userId":"pub-1","businessName":"Shop","email":"u@example.com",
+             "accessToken":"pub-tok","expiresAtEpochMs":$future,
+             "permissions":["transfer_ownership","manage_website_updates"]}
+        """.trimIndent()
+        val pubRes = EmergencyServiceApiClient.parseLoginOutcome(publicJson, "Shop", "u@example.com")
+        assertTrue(pubRes.success)
+        assertTrue(pubRes.data is EmergencyLoginOutcome.PublicSession)
+        val pubSession = (pubRes.data as EmergencyLoginOutcome.PublicSession).session
+        assertEquals(EmergencyAccountRole.PUBLIC_USER, pubSession.role)
+        assertTrue(pubSession.permissions.isEmpty())
+        assertFalse(pubSession.isVerifiedOwner())
+
+        // Owner login payload missing stepUpRequired/challengeId => rejected (fail-closed)
+        val unsafeOwnerJson = """
+            {"role":"owner","emailMatched":true,"passwordMatched":true,"stepUpRequired":false,
+             "ownerAccessToken":"should-be-ignored"}
+        """.trimIndent()
+        val unsafeRes = EmergencyServiceApiClient.parseLoginOutcome(unsafeOwnerJson, "Biz", "o@example.com")
+        assertFalse(unsafeRes.success)
+        assertNull(unsafeRes.data)
+
+        // Valid Owner challenge response => returns OwnerStepUpChallenge (no owner token yet)
+        val challengeJson = """
+            {"role":"owner","businessName":"Subhom Bazaar","email":"o@example.com",
+             "emailMatched":true,"passwordMatched":true,"stepUpRequired":true,
+             "challengeId":"chl-123","challengeNonce":"nonce-abc",
+             "challengeExpiresAtEpochMs":$future}
+        """.trimIndent()
+        val chlRes = EmergencyServiceApiClient.parseLoginOutcome(challengeJson, "Subhom Bazaar", "o@example.com")
+        assertTrue(chlRes.success)
+        assertTrue(chlRes.data is EmergencyLoginOutcome.OwnerStepUpChallenge)
+        val challenge = (chlRes.data as EmergencyLoginOutcome.OwnerStepUpChallenge).challenge
+        assertTrue(challenge.isValidForStepUp(now))
+        assertFalse(challenge.isValidForStepUp(future + 1000L))
+        assertFalse(challenge.copy(passwordMatched = false).isValidForStepUp(now))
+
+        val payload = EmergencySecurityPolicy.buildStepUpSigningPayload("chl-123", "nonce-abc", "ABCDEF", now)
+        assertEquals("chl-123|nonce-abc|abcdef|$now", payload)
+
+        val dirtyStepUp = OwnerStepUpState(
+            activeChallenge = challenge,
+            emailVerified = true,
+            passwordVerified = true,
+            photographCaptured = true,
+            biometricVerified = true
+        )
+        assertTrue(dirtyStepUp.isAwaitingStepUp)
+        assertFalse(dirtyStepUp.hasAllRequiredChecks)
+
+        val cleared = dirtyStepUp.cleared()
+        assertFalse(cleared.isAwaitingStepUp)
+        assertFalse(cleared.emailVerified)
+        assertFalse(cleared.passwordVerified)
+        assertFalse(cleared.photographCaptured)
+        assertFalse(cleared.biometricVerified)
+        assertFalse(cleared.serverConfirmed)
+        assertNull(cleared.activeChallenge)
     }
 }

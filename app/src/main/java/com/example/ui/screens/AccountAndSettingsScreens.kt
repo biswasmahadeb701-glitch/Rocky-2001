@@ -65,8 +65,8 @@ fun AccountScreen(
     onOpenSocialLinks: () -> Unit = {},
     onOpenLogoStudio: () -> Unit = {},
     onOpenFollowedShops: () -> Unit,
-    onOpenPublicUpload: () -> Unit = onOpenSupplierOnboarding,
     onOpenProductListing: () -> Unit = {},
+    onOpenPublicUpload: () -> Unit = onOpenProductListing,
     onOpenResellDashboard: () -> Unit = {},
     onOpenAdminConsole: () -> Unit = {},
     onOpenWebsiteControl: () -> Unit = {},
@@ -246,7 +246,9 @@ fun AccountScreen(
                             if (ok) showGstInfoDialog = false
                         }
                     },
-                    title = "GST Registration"
+                    title = "GST Registration",
+                    fixedBottomSaveButton = true,
+                    modifier = Modifier.heightIn(max = 620.dp)
                 )
                 Surface(
                     color = SurfaceWhite,
@@ -509,16 +511,8 @@ fun AccountScreen(
                     testTag = "delivery_partner_row"
                 )
             }
-            item {
-                AccountMenuRow(
-                    icon = Icons.Outlined.CloudUpload,
-                    title = "Public Product & Media Upload",
-                    subtitle = "Camera, Gallery, File Manager, Video & Audio Publisher",
-                    badge = AppStrings.get(lang, "new_badge"),
-                    onClick = onOpenPublicUpload,
-                    testTag = "public_product_upload_row"
-                )
-            }
+            // "Public Product & Media Upload" menu option is hidden; all Camera, Gallery,
+            // File Manager, and Video/Audio Publisher tools live inside Product Listing Studio.
             item {
                 AccountMenuRow(
                     icon = Icons.Outlined.PostAdd,
@@ -921,6 +915,12 @@ fun AccountSettingsScreen(
     val manualBuildStatus by viewModel.manualBuildStatus.collectAsStateWithLifecycle()
     val refundSettingUi by viewModel.refundSettingUiState.collectAsStateWithLifecycle()
     val ledgerEntries by viewModel.ledgerEntries.collectAsStateWithLifecycle()
+    val splitConfig by viewModel.splitTaxConfig.collectAsStateWithLifecycle()
+    val adminUnlocked by viewModel.adminController.adminUnlocked.collectAsStateWithLifecycle()
+    val canViewFinancialReports = com.example.gstsplit.SplitAccessGuard.canReadAdminFinancials(
+        role = com.example.gstsplit.SplitAccessRole.fromSession(adminUnlocked, settings.userRole),
+        config = splitConfig
+    )
     val healthSnapshot by viewModel.healthSnapshot.collectAsStateWithLifecycle()
     val mediaAssets by viewModel.mediaAssets.collectAsStateWithLifecycle()
     val gstinDisplay = GstRegistrationValidator.formatSummary(
@@ -1202,9 +1202,9 @@ fun AccountSettingsScreen(
                         HorizontalDivider(color = CardBorder, modifier = Modifier.padding(horizontal = 14.dp))
                         OrderedSettingRow(
                             number = 3,
-                            icon = Icons.Outlined.CloudUpload,
-                            title = "Upload & Publish New Public Products",
-                            subtitle = "Capture media & publish to live catalog",
+                            icon = Icons.Outlined.PostAdd,
+                            title = "Supplier & Seller Studio (Media & Listing)",
+                            subtitle = "Camera, Gallery, Files, Video/Audio Publisher & Drafts",
                             onClick = onOpenPublicUpload,
                             testTag = "ordered_setting_upload_publish"
                         )
@@ -1622,7 +1622,7 @@ fun AccountSettingsScreen(
                         ) {
                             Icon(Icons.Outlined.Storefront, contentDescription = null, tint = Color.White)
                             Spacer(Modifier.width(8.dp))
-                            Text("Upload & Publish New Public Product", color = Color.White)
+                            Text("Open Product Listing Studio", color = Color.White)
                         }
                     }
                 }
@@ -2057,8 +2057,8 @@ fun AccountSettingsScreen(
                 }
             }
 
-            // 8. Double-Entry Financial Ledger & Tax Statement Export
-            item {
+            // 8. Double-Entry Financial Ledger & Tax Statement Export (Admin Only when adminOnlyReports is enabled)
+            if (canViewFinancialReports) item {
                 val isBalanced = FinancialLedgerCalculator.isBalanced(ledgerEntries)
                 val totalDebits = ledgerEntries.filter { it.entryType == "DEBIT" }.sumOf { it.amountInr }
                 val totalCredits = ledgerEntries.filter { it.entryType == "CREDIT" }.sumOf { it.amountInr }

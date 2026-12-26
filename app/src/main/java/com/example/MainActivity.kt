@@ -108,6 +108,7 @@ fun SubhomBazaarRoot(
     val context = LocalContext.current
     val settings by vm.settings.collectAsStateWithLifecycle()
     val canAccessWebsiteControl by websiteVm.canAccessWebsiteControl.collectAsStateWithLifecycle()
+    val publicMaintenanceState by websiteVm.publicMaintenanceState.collectAsStateWithLifecycle()
     val shareTarget by vm.shareDialogProduct.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
     val showUpdateDialog by vm.showUpdateDialog.collectAsStateWithLifecycle()
@@ -133,6 +134,7 @@ fun SubhomBazaarRoot(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 vm.syncRemoteConfig(manual = false)
+                websiteVm.refreshPublicMaintenanceStatus()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -326,6 +328,9 @@ fun SubhomBazaarRoot(
                                                 )
                                             }
                                         }
+                                        com.example.voicelock.PublicMaintenanceTimerBanner(
+                                            publicState = publicMaintenanceState
+                                        )
                                         UpdateAvailableBanner(
                                             state = updateState,
                                             onOpenDialog = { vm.openUpdateDialog() }
@@ -435,7 +440,7 @@ fun SubhomBazaarRoot(
                             backStack.add(AppRoute.MainTabs)
                             activeTab = MainTab.MALL
                         },
-                        onOpenPublicUpload = { pushRoute(AppRoute.Supplier) },
+                        onOpenPublicUpload = { pushRoute(AppRoute.ProductListing) },
                         onOpenProductListing = { pushRoute(AppRoute.ProductListing) },
                         onOpenResellDashboard = { pushRoute(AppRoute.ResellDashboard) },
                         onOpenAdminConsole = { pushRoute(AppRoute.AdminCommandAndHealth(0)) },
@@ -453,7 +458,7 @@ fun SubhomBazaarRoot(
                         viewModel = vm,
                         focusSocialSection = currentRoute.focusSocialSection,
                         focusLogoSection = currentRoute.focusLogoSection,
-                        onOpenPublicUpload = { pushRoute(AppRoute.Supplier) },
+                        onOpenPublicUpload = { pushRoute(AppRoute.ProductListing) },
                         onOpenAdminConsole = { pushRoute(AppRoute.AdminCommandAndHealth(1)) },
                         onOpenWebsiteControl = { pushRoute(AppRoute.WebsiteControlCenter(0)) },
                         showWebsiteControl = canAccessWebsiteControl,

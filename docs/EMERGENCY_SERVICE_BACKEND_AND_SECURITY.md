@@ -13,8 +13,9 @@ All endpoints are mounted under the configured `websiteApiBaseUrl` (set in **Web
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| `POST` | `/api/emergency/auth/register` | Public | Create profile (`businessName`, `email`, `password`, `deviceId`). Always assigns `role: "public_user"`. |
-| `POST` | `/api/emergency/auth/login` | Public | Verify password hash (`scrypt`/`argon2`), issue short-lived `accessToken` + `expiresAtEpochMs`, return server-verified `role` & `permissions`. |
+| `POST` | `/api/auth/emergency/login` | Public | Verify password hash (`scrypt`/`argon2`). For public accounts, return `role: "public"` + normal `accessToken`. For Owner accounts, return `role: "owner"`, `emailMatched: true`, `passwordMatched: true`, `stepUpRequired: true`, and a short-lived single-use `challengeId` + `challengeNonce` (never an owner token yet). |
+| `POST` | `/api/auth/owner/verify-step-up` | Challenge | Validate non-expired unused `challengeId`, live camera photograph (liveness + face match), and hardware ECDSA P-256 signature (`SHA256withECDSA`) over `challengeId|challengeNonce|photoSha256|photoCapturedAtEpochMs`. Return `verified: true`, `role: "owner"`, and short-lived `ownerAccessToken` ONLY when both checks pass; otherwise HTTP `401`/`403`. |
+| `POST` | `/api/emergency/auth/register` | Public | Create profile (`businessName`, `email`, `password`, `deviceId`). Always assigns `role: "public"`. |
 | `POST` | `/api/emergency/auth/forgot-password` | Public | Send time-limited, single-use email verification reset link. Always return generic `200` to prevent email enumeration. |
 | `POST` | `/api/emergency/auth/logout` | Bearer | Revoke current session token server-side (`token_revoked_at`). |
 | `GET` | `/api/emergency/auth/verify-owner` | Bearer | Re-verify current token, `role`, and `permissions`. Called after BiometricPrompt unlock or manual re-check. |
@@ -65,3 +66,93 @@ Never commit `.env`, API tokens, signing keystores, or passwords to Git. Configu
 - Gallery selection uses the zero-permission Android Photo Picker (`ActivityResultContracts.PickVisualMedia`).
 - Camera capture requests `android.permission.CAMERA` strictly on user tap.
 - Biometric unlock uses native Android `BiometricPrompt` (`BIOMETRIC_STRONG` on API 30+) to unlock a previously authenticated, non-expired, encrypted local session only — it **never** grants Owner/Admin rights without backend verification.
+
+## 7. Two-Stage Owner Step-Up Contract & Verification Reference
+The Android client uses zero hardcoded owner emails, passwords, reference photos, or local bypasses.
+
+### A. `POST /api/auth/emergency/login`
+Request:
+```json
+{
+  "businessName": "Subhom Bazaar",
+  "email": "user@example.com",
+  "password": "********",
+  "deviceId": "..."
+}
+```
+Response (Public User):
+```json
+{
+  "role": "public",
+  "userId": "pub_...",
+  "businessName": "Subhom Bazaar",
+  "email": "user@example.com",
+  "accessToken": "<short-lived-public-token>",
+  "expiresAtEpochMs": 1790000000000
+}
+```
+Response (Owner — NO `ownerAccessToken` returned yet):
+```json
+{
+  "role": "owner",
+  "businessName": "Subhom Bazaar",
+  "email": "owner@example.com",
+  "emailMatched": true,
+  "passwordMatched": true,
+  "stepUpRequired": true,
+  "challengeId": "<uuid>",
+  "challengeNonce": "<random-32-byte-hex>",
+  "challengeExpiresAtEpochMs": 1790000300000
+}
+```
+
+### B. `POST /api/auth/owner/verify-step-up`
+Request:
+```json
+{
+  "challengeId": "<uuid>",
+  "mimeType": "image/jpeg",
+  "imageBase64": "<fresh-live-camera-jpeg>",
+  "photoSha256": "<hex>",
+  "photoCapturedAtEpochMs": 1790000010000,
+  "deviceKeyId": "<key-id>",
+  "publicKeySpkiBase64": "<der-spki-ec-p256>",
+  "signedPayload": "<challengeId>|<challengeNonce>|<photoSha256>|<photoCapturedAtEpochMs>",
+  "biometricSignatureBase64": "<der-ecdsa-sha256-sig>",
+  "biometricType": "BIOMETRIC_STRONG"
+}
+```
+Server Verification Rules (Node/Express reference):
+```js
+import crypto from "node:crypto";
+
+// 1. Atomically consume non-expired unused challengeId from Redis/DB (prevents replay)
+// 2. Verify SHA-256 of decoded imageBase64 === photoSha256 and check photo freshness
+// 3. Run liveness + face match against owner's server-side reference embedding
+// 4. Verify Android Keystore EC P-256 signature against enrolled device public key:
+const expectedPayload = `${challenge.id}|${challenge.nonce}|${photoSha256.toLowerCase()}|${photoCapturedAtEpochMs}`;
+const publicKey = crypto.createPublicKey({
+  key: Buffer.from(publicKeySpkiBase64, "base64"),
+  format: "der",
+  type: "spki",
+});
+const sigValid = crypto.verify(
+  "sha256",
+  Buffer.from(signedPayload, "utf8"),
+  publicKey,
+  Buffer.from(biometricSignatureBase64, "base64")
+);
+if (signedPayload !== expectedPayload || !sigValid || !faceMatchOk || !livenessOk) {
+  return res.status(401).json({ verified: false, message: "Step-up verification failed." });
+}
+// 5. Return short-lived ownerAccessToken ONLY after both checks succeed:
+return res.status(200).json({
+  verified: true,
+  role: "owner",
+  ownerAccessToken,
+  expiresAtEpochMs,
+  permissions: owner.permissions,
+  profilePhotoUrl: storedLivePhotoUrl,
+});
+```
+

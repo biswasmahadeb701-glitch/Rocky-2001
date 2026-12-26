@@ -344,7 +344,7 @@ fun EmergencyLockedOwnerSecurityCard(
                 }
             }
             Text(
-                text = "Ordinary and public sessions only have access to authorized public options. Sensitive Owner credentials, reference photo verification (1000022437.png), and platform controls stay completely hidden and locked until the Owner completes all required server and biometric checks.",
+                text = "Ordinary and public sessions only have access to authorized public options. Sensitive Owner credentials and platform controls stay completely hidden and locked until the Owner completes all required server and biometric checks.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
@@ -583,3 +583,218 @@ private fun VerificationStepRow(
     }
 }
 
+/**
+ * Owner Step-Up Verification card shown strictly AFTER POST /api/auth/emergency/login confirms
+ * the Owner's email & password and issues a short-lived challengeId.
+ *
+ * - Automatically displays Email Address and Password as verified (never re-prompts).
+ * - Displays all 4 required verification stages: Photograph, Face Scan, Fingerprint, Biometric Verification.
+ * - Live Camera capture ONLY (no gallery/static image selection).
+ * - Keeps all Owner controls hidden/locked until the server returns ownerAccessToken.
+ */
+@Composable
+fun EmergencyOwnerStepUpCard(
+    stepUpState: com.example.emergency.OwnerStepUpState,
+    biometricSupported: Boolean,
+    isBusy: Boolean,
+    onCaptureLivePhotograph: () -> Unit,
+    onRunBiometricVerification: () -> Unit,
+    onCancelAndReset: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val working = isBusy || stepUpState.isSubmitting
+    val verifiedEmail = stepUpState.activeChallenge?.email.orEmpty()
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SurfaceWhite),
+        border = BorderStroke(1.dp, MagentaPrimary.copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 600.dp)
+            .testTag("emergency_owner_step_up_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .background(MagentaLightContainer, RoundedCornerShape(10.dp))
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.VerifiedUser,
+                        contentDescription = "Owner step-up verification",
+                        tint = MagentaPrimary
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Owner Verification Controls",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "Complete live camera & biometric verification to unlock Owner controls",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+            }
+
+            // Email & Password automatically verified by server challenge — never re-prompted
+            VerificationStepRow(
+                title = "Email Address",
+                subtitle = if (verifiedEmail.isNotBlank()) "Verified by server ($verifiedEmail)" else "Verified by server",
+                verified = stepUpState.emailVerified
+            )
+            VerificationStepRow(
+                title = "Password",
+                subtitle = "Verified by server challenge",
+                verified = stepUpState.passwordVerified
+            )
+
+            HorizontalDivider(color = CardBorder)
+
+            Text(
+                text = "Required Step-Up Verification",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary
+            )
+
+            // 4 explicit verification stages requested for Owner step-up
+            VerificationStepRow(
+                title = "1. Photograph",
+                subtitle = when {
+                    stepUpState.photographVerified -> "Live photograph verified by server"
+                    stepUpState.photographCaptured -> "Live camera capture ready (awaiting server check)"
+                    else -> "Capture a fresh live photograph using the camera only"
+                },
+                verified = stepUpState.photographCaptured || stepUpState.photographVerified
+            )
+            VerificationStepRow(
+                title = "2. Face Scan",
+                subtitle = if (stepUpState.faceScanVerified) "Face biometric check passed" else "Checked via live camera & device biometric",
+                verified = stepUpState.faceScanVerified || stepUpState.serverConfirmed
+            )
+            VerificationStepRow(
+                title = "3. Fingerprint",
+                subtitle = if (stepUpState.fingerprintVerified) "Fingerprint check passed" else "Confirmed via Android Keystore biometric prompt",
+                verified = stepUpState.fingerprintVerified || stepUpState.serverConfirmed
+            )
+            VerificationStepRow(
+                title = "4. Biometric Verification",
+                subtitle = when {
+                    stepUpState.serverConfirmed -> "Verified by server — Owner token issued"
+                    stepUpState.biometricVerified -> "Hardware signature created — confirming with server"
+                    biometricSupported -> "Signs server challenge with device-bound EC P-256 key"
+                    else -> "Strong biometric hardware is not enrolled on this device"
+                },
+                verified = stepUpState.biometricVerified || stepUpState.serverConfirmed
+            )
+
+            stepUpState.statusNote?.takeIf { it.isNotBlank() }?.let { note ->
+                Surface(
+                    color = BackgroundSoft,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            stepUpState.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                Surface(
+                    color = ErrorRed.copy(alpha = 0.10f),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ErrorRed,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            if (!stepUpState.photographCaptured) {
+                Button(
+                    onClick = onCaptureLivePhotograph,
+                    enabled = !working,
+                    colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("emergency_step_up_camera_btn")
+                ) {
+                    Icon(Icons.Outlined.PhotoCamera, contentDescription = null, tint = Color.White)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Capture Live Photograph (Camera Only)", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onCaptureLivePhotograph,
+                    enabled = !working,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("emergency_step_up_retake_camera_btn")
+                ) {
+                    Icon(Icons.Outlined.PhotoCamera, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Retake Live Photograph")
+                }
+
+                Button(
+                    onClick = onRunBiometricVerification,
+                    enabled = !working && biometricSupported,
+                    colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("emergency_step_up_biometric_btn")
+                ) {
+                    if (working) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                    } else {
+                        Icon(Icons.Outlined.Fingerprint, contentDescription = null, tint = Color.White)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text("Verify Face / Fingerprint & Unlock", color = Color.White, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            TextButton(
+                onClick = onCancelAndReset,
+                enabled = !working,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("emergency_step_up_cancel_btn")
+            ) {
+                Text("Cancel & Reset Verification", color = ErrorRed)
+            }
+        }
+    }
+}

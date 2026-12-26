@@ -3,13 +3,13 @@ package com.example.emergency
 import java.security.MessageDigest
 
 enum class EmergencyAccountRole(val serverCode: String, val displayLabel: String) {
-    PUBLIC_USER("public_user", "Public User"),
+    PUBLIC_USER("public", "Public User"),
     OWNER("owner", "Verified Owner");
 
     companion object {
         /**
          * Fail-closed RBAC parser: only an exact server-verified "owner" value grants Owner role.
-         * Everything else strictly defaults to PUBLIC_USER.
+         * Everything else ("public", "public_user", null, unknown) strictly defaults to PUBLIC_USER.
          */
         fun fromServerCode(raw: String?): EmergencyAccountRole =
             if (raw?.trim().equals("owner", ignoreCase = true)) OWNER else PUBLIC_USER
@@ -34,7 +34,7 @@ enum class EmergencyOwnerPermission(val code: String, val label: String) {
 
 /**
  * Dual operating mode model for Emergency & Owner Management:
- * - OWNER_ORIGINAL: Full administrative control & private dashboard (only after ALL verifications succeed).
+ * - OWNER_ORIGINAL: Full administrative control & private dashboard (only after ALL verifications + server token).
  * - PUBLIC_DUPLICATE: Authorized public features & emergency options only (fail-closed default).
  */
 enum class EmergencyOperatingMode(
@@ -52,6 +52,80 @@ enum class EmergencyOperatingMode(
         displayLabel = "Duplicate Mode (Public Mode)",
         description = "Authorized public features and emergency options only. Private settings and data remain hidden."
     );
+}
+
+/**
+ * Short-lived server challenge issued by POST /api/auth/emergency/login when
+ * the server confirms email & password belong to the Owner account.
+ * No owner access token exists until POST /api/auth/owner/verify-step-up succeeds.
+ */
+data class OwnerStepUpChallengeData(
+    val businessName: String,
+    val email: String,
+    val challengeId: String,
+    val challengeNonce: String = "",
+    val expiresAtEpochMs: Long = 0L,
+    val emailMatched: Boolean = false,
+    val passwordMatched: Boolean = false,
+    val stepUpRequired: Boolean = true,
+    val domain: String = EmergencySecurityPolicy.DEFAULT_DOMAIN
+) {
+    fun isValidForStepUp(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
+        emailMatched &&
+            passwordMatched &&
+            stepUpRequired &&
+            challengeId.isNotBlank() &&
+            (expiresAtEpochMs <= 0L || nowEpochMs < expiresAtEpochMs)
+}
+
+/**
+ * Outcome returned by POST /api/auth/emergency/login.
+ */
+sealed interface EmergencyLoginOutcome {
+    data class PublicSession(val session: EmergencySession) : EmergencyLoginOutcome
+    data class OwnerStepUpChallenge(val challenge: OwnerStepUpChallengeData) : EmergencyLoginOutcome
+}
+
+/**
+ * Cryptographic proof produced by Android Keystore EC P-256 key inside BiometricPrompt.CryptoObject.
+ * The server verifies signatureBase64 against publicKeySpkiBase64 over signedPayload.
+ */
+data class BiometricCryptoProof(
+    val deviceKeyId: String,
+    val publicKeySpkiBase64: String,
+    val signedPayload: String,
+    val signatureBase64: String,
+    val biometricType: String = "BIOMETRIC_STRONG"
+)
+
+data class OwnerStepUpState(
+    val activeChallenge: OwnerStepUpChallengeData? = null,
+    val emailVerified: Boolean = false,
+    val passwordVerified: Boolean = false,
+    val photographCaptured: Boolean = false,
+    val photographVerified: Boolean = false,
+    val faceScanVerified: Boolean = false,
+    val fingerprintVerified: Boolean = false,
+    val biometricVerified: Boolean = false,
+    val serverConfirmed: Boolean = false,
+    val capturedPhotoMime: String = "",
+    val capturedPhotoSha256: String = "",
+    val capturedPhotoAtEpochMs: Long = 0L,
+    val isSubmitting: Boolean = false,
+    val statusNote: String? = null,
+    val errorMessage: String? = null
+) {
+    val isAwaitingStepUp: Boolean
+        get() = activeChallenge != null && !serverConfirmed
+
+    val hasAllRequiredChecks: Boolean
+        get() = emailVerified &&
+            passwordVerified &&
+            photographVerified &&
+            biometricVerified &&
+            serverConfirmed
+
+    fun cleared(): OwnerStepUpState = OwnerStepUpState()
 }
 
 data class OwnerPhotoAuditRecord(
@@ -105,21 +179,15 @@ data class EmergencySession(
     val isOwnerBiometricVerified: Boolean
         get() = ownerBiometricVerifiedAtEpochMs > 0L
 
-    /**
-     * Owner session check: active non-revoked non-expired session, unlocked state,
-     * server-verified timestamp, and server-issued OWNER role.
-     * Biometric unlock alone NEVER satisfies this check.
-     */
     fun isVerifiedOwner(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
-        isCredentialsVerified(nowEpochMs) &&
-            role == EmergencyAccountRole.OWNER
+        isCredentialsVerified(nowEpochMs) && role == EmergencyAccountRole.OWNER
 
     /**
-     * Full Owner access gate for sensitive platform/website controls and ownership transfer.
+     * Full Owner access gate for sensitive controls and ownership transfer.
      * Requires ALL factors simultaneously:
-     * 1. Active, non-revoked, non-expired server-verified OWNER session (email & password)
-     * 2. Server-verified owner photograph
-     * 3. Hardware fingerprint / face / biometric verification on this device
+     * 1. Active, non-revoked, non-expired server-issued ownerAccessToken (OWNER role)
+     * 2. Server-verified live photograph
+     * 3. Hardware cryptographic biometric verification bound to the server challenge
      */
     fun isFullyVerifiedOwner(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
         isVerifiedOwner(nowEpochMs) &&
@@ -136,12 +204,6 @@ data class EmergencySession(
         nowEpochMs: Long = System.currentTimeMillis()
     ): Boolean = isFullyVerifiedOwner(nowEpochMs) && permissions.contains(permission)
 
-    /**
-     * Resolves active operating mode fail-closed:
-     * returns OWNER_ORIGINAL only when email/password (server-verified OWNER role),
-     * Owner photograph verification, AND hardware biometric verification are all valid.
-     * Any missing/failed/expired/revoked check automatically switches to PUBLIC_DUPLICATE.
-     */
     fun resolveOperatingMode(nowEpochMs: Long = System.currentTimeMillis()): EmergencyOperatingMode =
         if (isFullyVerifiedOwner(nowEpochMs)) {
             EmergencyOperatingMode.OWNER_ORIGINAL
@@ -239,10 +301,6 @@ object EmergencyAuthValidator {
         }
     }
 
-    /**
-     * Validates format of a PIN or OTP before submitting to the server for step-up verification.
-     * No PIN or OTP values are ever hardcoded or checked locally.
-     */
     fun validatePinOrOtp(pinOrOtp: String): EmergencyValidationResult {
         val clean = pinOrOtp.trim()
         return when {
@@ -258,19 +316,25 @@ object EmergencyAuthValidator {
 object EmergencySecurityPolicy {
     const val DEFAULT_DOMAIN = "mahadebrajlakshibiswassubhom.com"
     const val MAX_PROFILE_PHOTO_BYTES = 2 * 1024 * 1024 // 2 MB upload cap
-    const val OWNER_REFERENCE_IMAGE_NAME = "1000022437.png"
-    const val APPROVED_OWNER_NAME = "Shubha Ranjan Goswami"
+
+    fun computeSha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun buildStepUpSigningPayload(
+        challengeId: String,
+        challengeNonce: String,
+        photoSha256Hex: String,
+        photoCapturedAtEpochMs: Long
+    ): String = "${challengeId.trim()}|${challengeNonce.trim()}|${photoSha256Hex.trim().lowercase()}|$photoCapturedAtEpochMs"
 
     fun computeAccountKey(email: String): String {
         val normalized = email.trim().lowercase()
         if (normalized.isEmpty()) return "anonymous"
-        val digest = MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }.take(24)
+        return computeSha256Hex(normalized.toByteArray(Charsets.UTF_8)).take(24)
     }
 
-    /**
-     * Preserves the original website domain during business updates or ownership transfers.
-     */
     fun enforceImmutableDomain(existingDomain: String?, requestedDomain: String? = null): String {
         val locked = existingDomain?.trim()?.lowercase()?.removePrefix("https://")?.removePrefix("http://")?.substringBefore("/").orEmpty()
         if (locked.isNotBlank()) return locked
@@ -283,10 +347,6 @@ object EmergencySecurityPolicy {
         return clean == "image/jpeg" || clean == "image/jpg" || clean == "image/png" || clean == "image/webp"
     }
 
-    /**
-     * Fail-closed biometric check: fingerprint may only unlock a previously authenticated,
-     * non-expired, non-revoked session. It NEVER grants Owner privileges by itself.
-     */
     fun canAttemptBiometricUnlock(
         biometricEnabled: Boolean,
         hasStoredEncryptedToken: Boolean,

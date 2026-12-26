@@ -316,40 +316,48 @@ fun OrdersScreen(viewModel: MainViewModel) {
     val allProducts by viewModel.allProducts.collectAsStateWithLifecycle()
     val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val splitConfig by viewModel.splitTaxConfig.collectAsStateWithLifecycle()
+    val adminUnlocked by viewModel.adminController.adminUnlocked.collectAsStateWithLifecycle()
+    val hideUserBills = com.example.gstsplit.SplitAccessGuard.shouldHideBillsForCaller(
+        role = com.example.gstsplit.SplitAccessRole.fromSession(adminUnlocked, settings.userRole),
+        config = splitConfig
+    )
     var selectedInvoiceOrder by remember { mutableStateOf<OrderEntity?>(null) }
 
-    selectedInvoiceOrder?.let { ord ->
-        AlertDialog(
-            onDismissRequest = { selectedInvoiceOrder = null },
-            title = { Text("GST Tax Invoice • ${ord.gstInvoiceNumber}") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(settings.businessName, fontWeight = FontWeight.Bold)
-                    Text("Phone: ${settings.businessPhone} | ${settings.businessEmail}", style = MaterialTheme.typography.bodySmall)
-                    Text("Seller GSTIN/EID: ${ord.sellerGstinOrEid}", style = MaterialTheme.typography.bodySmall, color = MagentaPrimary)
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                    Text("Order: ${ord.orderNumber}", fontWeight = FontWeight.SemiBold)
-                    Text(ord.itemsSummary, style = MaterialTheme.typography.bodySmall)
-                    Text("Taxable + GST Included: ₹${"%.2f".format(ord.gstAmountInr)}", style = MaterialTheme.typography.bodySmall)
-                    Text("Total Paid/Due: ₹${ord.totalAmountInr.toInt()} (${ord.paymentMethod})", fontWeight = FontWeight.Bold)
-                    Text("Ship To: ${ord.shippingAddress}", style = MaterialTheme.typography.bodySmall)
+    if (!hideUserBills) {
+        selectedInvoiceOrder?.let { ord ->
+            AlertDialog(
+                onDismissRequest = { selectedInvoiceOrder = null },
+                title = { Text("GST Tax Invoice • ${ord.gstInvoiceNumber}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(settings.businessName, fontWeight = FontWeight.Bold)
+                        Text("Phone: ${settings.businessPhone} | ${settings.businessEmail}", style = MaterialTheme.typography.bodySmall)
+                        Text("Seller GSTIN/EID: ${ord.sellerGstinOrEid}", style = MaterialTheme.typography.bodySmall, color = MagentaPrimary)
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        Text("Order: ${ord.orderNumber}", fontWeight = FontWeight.SemiBold)
+                        Text(ord.itemsSummary, style = MaterialTheme.typography.bodySmall)
+                        Text("Taxable + GST Included: ₹${"%.2f".format(ord.gstAmountInr)}", style = MaterialTheme.typography.bodySmall)
+                        Text("Total Paid/Due: ₹${ord.totalAmountInr.toInt()} (${ord.paymentMethod})", fontWeight = FontWeight.Bold)
+                        Text("Ship To: ${ord.shippingAddress}", style = MaterialTheme.typography.bodySmall)
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val copy = "GST Invoice ${ord.gstInvoiceNumber}\n${settings.businessName}\nOrder ${ord.orderNumber}\nItems: ${ord.itemsSummary}\nTotal: ₹${ord.totalAmountInr.toInt()} (GST: ₹${"%.2f".format(ord.gstAmountInr)})"
+                            DeviceActions.openWhatsAppBusiness(context, settings.businessPhone, copy)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary)
+                    ) {
+                        Text("Share WhatsApp Copy")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { selectedInvoiceOrder = null }) { Text("Close") }
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val copy = "GST Invoice ${ord.gstInvoiceNumber}\n${settings.businessName}\nOrder ${ord.orderNumber}\nItems: ${ord.itemsSummary}\nTotal: ₹${ord.totalAmountInr.toInt()} (GST: ₹${"%.2f".format(ord.gstAmountInr)})"
-                        DeviceActions.openWhatsAppBusiness(context, settings.businessPhone, copy)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary)
-                ) {
-                    Text("Share WhatsApp Copy")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { selectedInvoiceOrder = null }) { Text("Close") }
-            }
-        )
+            )
+        }
     }
 
     LazyColumn(
@@ -361,7 +369,12 @@ fun OrdersScreen(viewModel: MainViewModel) {
     ) {
         item {
             Text("My Orders & Tracking", style = MaterialTheme.typography.headlineSmall)
-            Text("Live status, GST invoice copies & delivery tracking", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            Text(
+                if (hideUserBills) "Live order status & delivery tracking"
+                else "Live status, GST invoice copies & delivery tracking",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
         }
 
         if (orders.isEmpty()) {
@@ -380,7 +393,12 @@ fun OrdersScreen(viewModel: MainViewModel) {
                         Icon(Icons.Outlined.Inventory2, contentDescription = null, tint = MagentaPrimary, modifier = Modifier.size(48.dp))
                         Spacer(modifier = Modifier.height(8.dp))
                         Text("No orders placed yet", style = MaterialTheme.typography.titleMedium)
-                        Text("Checkout from your cart to generate live tracking & GST invoice", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        Text(
+                            if (hideUserBills) "Checkout from your cart to track live delivery status"
+                            else "Checkout from your cart to generate live tracking & GST invoice",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
                     }
                 }
             }
@@ -413,11 +431,13 @@ fun OrdersScreen(viewModel: MainViewModel) {
 
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { selectedInvoiceOrder = ord },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("GST Bill", maxLines = 1)
+                            if (!hideUserBills) {
+                                OutlinedButton(
+                                    onClick = { selectedInvoiceOrder = ord },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("GST Bill", maxLines = 1)
+                                }
                             }
                             if (ord.orderStatus != "Delivered" && ord.orderStatus != "Return Requested") {
                                 Button(

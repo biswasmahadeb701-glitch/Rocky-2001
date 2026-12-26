@@ -56,6 +56,12 @@ fun ResellProductScreen(
     val existingResell by viewModel.observeResellProduct(productId).collectAsStateWithLifecycle(initialValue = null)
     val resellerBank by viewModel.resellerBankDetails.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val splitConfig by viewModel.splitTaxConfig.collectAsStateWithLifecycle()
+    val adminUnlocked by viewModel.adminController.adminUnlocked.collectAsStateWithLifecycle()
+    val hideUserBills = com.example.gstsplit.SplitAccessGuard.shouldHideBillsForCaller(
+        role = com.example.gstsplit.SplitAccessRole.fromSession(adminUnlocked, settings.userRole),
+        config = splitConfig
+    )
 
     val currentProduct = product
     if (currentProduct == null) {
@@ -240,7 +246,9 @@ fun ResellProductScreen(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Icon(Icons.Filled.Star, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(14.dp))
                                 Text("${String.format("%.1f", currentProduct.rating)} (${currentProduct.reviewCount})", style = MaterialTheme.typography.labelSmall, color = SuccessGreen)
-                                Text("• GST ${currentProduct.gstRatePercent}%", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                if (!hideUserBills) {
+                                    Text("• GST ${currentProduct.gstRatePercent}%", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                }
                             }
                         }
                     }

@@ -7,7 +7,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.data.local.AppPreferences
+import com.example.data.local.SubhomDatabase
 import com.example.data.local.UserSettingsState
+import com.example.voicelock.EmergencyLockDuration
+import com.example.voicelock.EmergencyVoiceLockPolicy
+import com.example.voicelock.EmergencyVoiceLockRepository
+import com.example.voicelock.PrivateOwnerLockSnapshot
+import com.example.voicelock.PublicMaintenanceTimerState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -27,6 +33,9 @@ data class EmergencyUiState(
 class EmergencyServiceViewModel(application: Application) : AndroidViewModel(application) {
     private val store = EmergencyServiceStore(application)
     private val prefs = AppPreferences(application)
+    private val voiceLockRepo = EmergencyVoiceLockRepository(
+        SubhomDatabase.getInstance(application).emergencyLockDao()
+    )
 
     private val currentDeviceId: String by lazy {
         try {
@@ -42,8 +51,53 @@ class EmergencyServiceViewModel(application: Application) : AndroidViewModel(app
     val persistedState: StateFlow<EmergencyPersistedState> = store.stateFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), EmergencyPersistedState())
 
+    /** Private owner-only lock state — ONLY rendered when session.isFullyVerifiedOwner() is true. */
+    val privateVoiceLockState: StateFlow<PrivateOwnerLockSnapshot> = voiceLockRepo.observePrivateLockState()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PrivateOwnerLockSnapshot())
+
+    /** Public-safe maintenance timer state — zero Owner Verification leakage. */
+    val publicMaintenanceState: StateFlow<PublicMaintenanceTimerState> = voiceLockRepo.observePublicMaintenanceState()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PublicMaintenanceTimerState())
+
     private val _uiState = MutableStateFlow(EmergencyUiState())
     val uiState: StateFlow<EmergencyUiState> = _uiState.asStateFlow()
+
+    private val _ownerStepUpState = MutableStateFlow(OwnerStepUpState())
+    val ownerStepUpState: StateFlow<OwnerStepUpState> = _ownerStepUpState.asStateFlow()
+
+    private val stepUpHook = OwnerStepUpAuthHook(
+        context = application,
+        onStateChanged = { next -> _ownerStepUpState.value = next },
+        onOwnerSessionGranted = { session ->
+            // saveAuthenticatedSession resets OWNER_BIO_VERIFIED_AT by design; record verified proofs right after.
+            store.saveAuthenticatedSession(session)
+            store.recordOwnerPhotoVerified(
+                email = session.email,
+                photoUrl = session.profilePhotoUrl,
+                verifiedAtEpochMs = session.ownerPhotoVerifiedAtEpochMs
+            )
+            store.recordOwnerBiometricVerified(session.ownerBiometricVerifiedAtEpochMs)
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    biometricUnlockedInProcess = true,
+                    photoVerificationWarning = null,
+                    statusMessage = "Owner step-up verified by server. Owner controls unlocked.",
+                    errorMessage = null
+                )
+            }
+        },
+        onFailureOrReset = { reason ->
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    photoVerificationWarning = reason,
+                    errorMessage = reason,
+                    statusMessage = null
+                )
+            }
+        }
+    )
 
     val effectiveSession: StateFlow<EmergencySession> = combine(persistedState, uiState) { persisted, ui ->
         val raw = persisted.session
@@ -82,9 +136,10 @@ class EmergencyServiceViewModel(application: Application) : AndroidViewModel(app
             EmergencyValidationResult.Valid -> Unit
         }
         val baseUrl = appSettings.value.websiteApiBaseUrl
+        stepUpHook.clearAllSilently()
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
-            val result = EmergencyServiceApiClient.authenticate(
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null, photoVerificationWarning = null) }
+            val result = EmergencyServiceApiClient.loginOrRegister(
                 baseUrl = baseUrl,
                 isSignUp = isSignUp,
                 businessName = businessName,
@@ -92,15 +147,33 @@ class EmergencyServiceViewModel(application: Application) : AndroidViewModel(app
                 password = password,
                 deviceId = currentDeviceId
             )
-            if (result.success && result.data != null) {
-                store.saveAuthenticatedSession(result.data)
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        biometricUnlockedInProcess = true,
-                        statusMessage = result.message,
-                        errorMessage = null
-                    )
+            val outcome = result.data
+            if (result.success && outcome != null) {
+                when (outcome) {
+                    is EmergencyLoginOutcome.PublicSession -> {
+                        stepUpHook.clearAllSilently()
+                        store.saveAuthenticatedSession(outcome.session)
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                biometricUnlockedInProcess = true,
+                                statusMessage = result.message,
+                                errorMessage = null
+                            )
+                        }
+                    }
+                    is EmergencyLoginOutcome.OwnerStepUpChallenge -> {
+                        // Do NOT save any owner token until server verifies live photo + biometric crypto proof.
+                        stepUpHook.beginWithChallenge(outcome.challenge)
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                biometricUnlockedInProcess = false,
+                                statusMessage = result.message,
+                                errorMessage = null
+                            )
+                        }
+                    }
                 }
             } else {
                 _uiState.update {
@@ -111,6 +184,56 @@ class EmergencyServiceViewModel(application: Application) : AndroidViewModel(app
                 }
             }
         }
+    }
+
+    fun submitOwnerStepUpLivePhoto(uri: Uri) {
+        if (EmergencyVoiceLockPolicy.isOwnerVerificationLocked(privateVoiceLockState.value)) {
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    errorMessage = "Owner Verification is temporarily locked. Please wait until the timer expires or deactivate from a verified owner device."
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
+            val res = stepUpHook.submitLivePhotograph(uri)
+            _uiState.update {
+                if (res.isSuccess) {
+                    it.copy(
+                        isBusy = false,
+                        statusMessage = "Live photograph captured. Complete biometric verification to unlock Owner controls.",
+                        errorMessage = null
+                    )
+                } else {
+                    it.copy(isBusy = false)
+                }
+            }
+        }
+    }
+
+    fun launchOwnerStepUpBiometric() {
+        if (EmergencyVoiceLockPolicy.isOwnerVerificationLocked(privateVoiceLockState.value)) {
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    errorMessage = "Owner Verification is temporarily locked."
+                )
+            }
+            return
+        }
+        val baseUrl = appSettings.value.websiteApiBaseUrl
+        stepUpHook.launchBiometricProof { proof ->
+            viewModelScope.launch {
+                _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = "Submitting verified proof to server...") }
+                stepUpHook.finalizeWithServer(baseUrl, proof)
+            }
+        }
+    }
+
+    fun cancelAndResetOwnerStepUp() {
+        stepUpHook.reset("Owner verification cancelled. Temporary data cleared and no owner token was saved.")
     }
 
     fun requestPasswordReset(email: String) {
@@ -261,59 +384,16 @@ class EmergencyServiceViewModel(application: Application) : AndroidViewModel(app
     }
 
     fun verifyOwnerPhoto(uri: Uri) {
-        val session = effectiveSession.value
-        if (!session.isVerifiedOwner()) {
-            _uiState.update {
-                it.copy(errorMessage = "Owner photograph verification requires a server-verified Owner session.")
-            }
+        if (_ownerStepUpState.value.isAwaitingStepUp) {
+            submitOwnerStepUpLivePhoto(uri)
             return
         }
-        val baseUrl = appSettings.value.websiteApiBaseUrl
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
-            val app = getApplication<Application>()
-            val mimeAndBytes = withContext(Dispatchers.IO) {
-                try {
-                    val mime = app.contentResolver.getType(uri) ?: "image/jpeg"
-                    val bytes = app.contentResolver.openInputStream(uri)?.use { stream ->
-                        stream.readBytes()
-                    }
-                    if (bytes != null) mime to bytes else null
-                } catch (_: Exception) {
-                    null
-                }
-            }
-            if (mimeAndBytes == null) {
-                _uiState.update { it.copy(isBusy = false, errorMessage = "Unable to read the selected photograph.") }
-                return@launch
-            }
-            val (mime, bytes) = mimeAndBytes
-            val res = EmergencyServiceApiClient.verifyOwnerPhotoIdentity(
-                baseUrl = baseUrl,
-                bearerToken = session.accessToken,
-                accountKey = session.accountKey,
-                mimeType = mime,
-                bytes = bytes
+        _uiState.update {
+            it.copy(
+                isBusy = false,
+                errorMessage = "Owner photograph verification requires an active server-issued step-up challenge. Sign in as Owner first.",
+                photoVerificationWarning = "Owner verification requires live camera capture bound to a fresh server challenge. Owner controls remain locked."
             )
-            if (res.success && !res.data.isNullOrBlank()) {
-                store.recordOwnerPhotoVerified(session.email, res.data, System.currentTimeMillis())
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        statusMessage = res.message,
-                        photoVerificationWarning = null
-                    )
-                }
-            } else {
-                // Fail closed: keep the system in Duplicate Mode (Public Mode) and display security warning.
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        errorMessage = res.message,
-                        photoVerificationWarning = "Owner facial verification failed or reference photo (${EmergencySecurityPolicy.OWNER_REFERENCE_IMAGE_NAME}) is unavailable. Staying in Duplicate Mode (Public Mode) with private controls hidden. Please verify again."
-                    )
-                }
-            }
         }
     }
 
@@ -322,6 +402,12 @@ class EmergencyServiceViewModel(application: Application) : AndroidViewModel(app
         if (!session.isFullyVerifiedOwner()) {
             _uiState.update {
                 it.copy(errorMessage = "Owner Mode must be active before replacing the registered reference photo.")
+            }
+            return
+        }
+        if (EmergencyVoiceLockPolicy.isOwnerVerificationLocked(privateVoiceLockState.value)) {
+            _uiState.update {
+                it.copy(errorMessage = "Owner Verification is temporarily locked.", photoReplacementStepUpVerified = false)
             }
             return
         }
@@ -367,6 +453,12 @@ class EmergencyServiceViewModel(application: Application) : AndroidViewModel(app
         if (!session.isFullyVerifiedOwner()) {
             _uiState.update {
                 it.copy(errorMessage = "Owner Mode must be active to replace the reference photograph.")
+            }
+            return
+        }
+        if (EmergencyVoiceLockPolicy.isOwnerVerificationLocked(privateVoiceLockState.value)) {
+            _uiState.update {
+                it.copy(errorMessage = "Owner Verification is temporarily locked.")
             }
             return
         }
@@ -633,6 +725,7 @@ class EmergencyServiceViewModel(application: Application) : AndroidViewModel(app
                 EmergencyServiceApiClient.revokeSessionOnServer(baseUrl, session.accessToken)
             }
             store.revokeAndClearSession()
+            stepUpHook.clearAllSilently()
             photoReplacementStepUpToken = ""
             _uiState.update {
                 it.copy(
@@ -642,6 +735,85 @@ class EmergencyServiceViewModel(application: Application) : AndroidViewModel(app
                     photoVerificationWarning = null,
                     statusMessage = "Signed out, session token revoked, and switched to Duplicate Mode (Public Mode)."
                 )
+            }
+        }
+    }
+
+    // --- Emergency Voice Lock System (Strictly Owner-Only) ---
+
+    fun refreshPublicMaintenanceStatus() {
+        val baseUrl = appSettings.value.websiteApiBaseUrl
+        viewModelScope.launch {
+            voiceLockRepo.refreshPublicStatus(baseUrl)
+        }
+    }
+
+    fun refreshOwnerVoiceLockStatus() {
+        val session = effectiveSession.value
+        if (!session.isFullyVerifiedOwner()) {
+            _uiState.update { it.copy(errorMessage = "Verified owner session required.") }
+            return
+        }
+        val baseUrl = appSettings.value.websiteApiBaseUrl
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
+            val res = voiceLockRepo.refreshOwnerStatus(baseUrl, session)
+            _uiState.update {
+                if (res.success) it.copy(isBusy = false, statusMessage = res.message, errorMessage = null)
+                else it.copy(isBusy = false, errorMessage = res.message)
+            }
+        }
+    }
+
+    fun enrollOwnerVoice(transcripts: List<String>) {
+        val session = effectiveSession.value
+        if (!session.isFullyVerifiedOwner()) {
+            _uiState.update { it.copy(errorMessage = "Verified owner session required.") }
+            return
+        }
+        val firstMatch = transcripts.firstOrNull {
+            EmergencyVoiceLockPolicy.matchEmergencyPhrase(it) is com.example.voicelock.VoicePhraseMatchResult.Matched
+        } ?: transcripts.firstOrNull().orEmpty()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
+            val res = voiceLockRepo.saveVoiceEnrollmentHash(session, firstMatch)
+            _uiState.update {
+                if (res.success) it.copy(isBusy = false, statusMessage = res.message, errorMessage = null)
+                else it.copy(isBusy = false, errorMessage = res.message)
+            }
+        }
+    }
+
+    fun activateEmergencyVoiceLock(transcripts: List<String>, duration: EmergencyLockDuration) {
+        val session = effectiveSession.value
+        if (!session.isFullyVerifiedOwner()) {
+            _uiState.update { it.copy(errorMessage = "Unauthorized: Verified owner session required.") }
+            return
+        }
+        val baseUrl = appSettings.value.websiteApiBaseUrl
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
+            val res = voiceLockRepo.activateByVoice(baseUrl, session, transcripts, duration)
+            _uiState.update {
+                if (res.success) it.copy(isBusy = false, statusMessage = res.message, errorMessage = null)
+                else it.copy(isBusy = false, errorMessage = res.message)
+            }
+        }
+    }
+
+    fun deactivateEmergencyVoiceLock(confirmText: String) {
+        val session = effectiveSession.value
+        if (!session.isFullyVerifiedOwner()) {
+            _uiState.update { it.copy(errorMessage = "Unauthorized: Verified owner session required.") }
+            return
+        }
+        val baseUrl = appSettings.value.websiteApiBaseUrl
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, statusMessage = null) }
+            val res = voiceLockRepo.deactivateLock(baseUrl, session, confirmText)
+            _uiState.update {
+                if (res.success) it.copy(isBusy = false, statusMessage = res.message, errorMessage = null)
+                else it.copy(isBusy = false, errorMessage = res.message)
             }
         }
     }

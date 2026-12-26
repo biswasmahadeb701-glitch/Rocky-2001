@@ -30,22 +30,29 @@ data class EmergencyOwnerVerification(
 /**
  * Real HTTPS-only backend API client for Emergency Service.
  * - Rejects HTTP, localhost, private RFC1918, and link-local metadata URLs.
- * - Never embeds hardcoded secrets, passwords, or API keys.
+ * - Never embeds hardcoded owner emails, passwords, reference images, or API keys.
+ * - Uses strict two-stage owner authentication:
+ *     1. POST /api/auth/emergency/login -> returns public session OR owner step-up challengeId
+ *     2. POST /api/auth/owner/verify-step-up -> validates challenge + live photo + crypto biometric proof
  * - Fails closed to PUBLIC_USER on any missing/invalid server response.
  */
 object EmergencyServiceApiClient {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 12_000
 
-    suspend fun authenticate(
+    /**
+     * Endpoint 1: POST /api/auth/emergency/login (and /api/emergency/auth/register for new public sign-ups).
+     * Never sends or trusts a client-side role field.
+     */
+    suspend fun loginOrRegister(
         baseUrl: String,
         isSignUp: Boolean,
         businessName: String,
         email: String,
         password: String,
         deviceId: String
-    ): EmergencyApiResult<EmergencySession> {
-        val path = if (isSignUp) "/api/emergency/auth/register" else "/api/emergency/auth/login"
+    ): EmergencyApiResult<EmergencyLoginOutcome> {
+        val path = if (isSignUp) "/api/emergency/auth/register" else "/api/auth/emergency/login"
         val body = "{" +
             "\"businessName\":\"${MiniJson.escape(businessName.trim())}\"," +
             "\"email\":\"${MiniJson.escape(email.trim().lowercase())}\"," +
@@ -56,7 +63,186 @@ object EmergencyServiceApiClient {
         if (!rawResult.success || rawResult.data == null) {
             return EmergencyApiResult(false, rawResult.statusCode, null, rawResult.message)
         }
-        return parseSessionResponse(rawResult.data, businessName.trim(), email.trim().lowercase())
+        return parseLoginOutcome(rawResult.data, businessName.trim(), email.trim().lowercase(), isSignUp)
+    }
+
+    /**
+     * Endpoint 2: POST /api/auth/owner/verify-step-up
+     * Validates short-lived challengeId, live camera photograph, and cryptographic biometric signature proof.
+     * Returns an Owner EmergencySession ONLY when server returns HTTP 2xx, verified=true, role="owner",
+     * and a non-blank ownerAccessToken.
+     */
+    suspend fun verifyOwnerStepUp(
+        baseUrl: String,
+        challenge: OwnerStepUpChallengeData,
+        photoMimeType: String,
+        photoBytes: ByteArray,
+        photoSha256Hex: String,
+        photoCapturedAtEpochMs: Long,
+        biometricProof: BiometricCryptoProof
+    ): EmergencyApiResult<EmergencySession> {
+        if (!challenge.isValidForStepUp()) {
+            return EmergencyApiResult(false, 401, null, "Step-up challenge expired or invalid. Please sign in again.")
+        }
+        if (!EmergencySecurityPolicy.isSafePhotoMime(photoMimeType)) {
+            return EmergencyApiResult(false, 400, null, "Live photograph must be JPEG, PNG, or WEBP.")
+        }
+        if (photoBytes.isEmpty() || photoBytes.size > EmergencySecurityPolicy.MAX_PROFILE_PHOTO_BYTES) {
+            return EmergencyApiResult(false, 413, null, "Live photograph must be between 1 byte and 2 MB.")
+        }
+        if (biometricProof.signatureBase64.isBlank() || biometricProof.publicKeySpkiBase64.isBlank()) {
+            return EmergencyApiResult(false, 401, null, "Valid cryptographic biometric proof is required.")
+        }
+
+        val imageBase64 = Base64.encodeToString(photoBytes, Base64.NO_WRAP)
+        val body = "{" +
+            "\"challengeId\":\"${MiniJson.escape(challenge.challengeId)}\"," +
+            "\"mimeType\":\"${MiniJson.escape(photoMimeType)}\"," +
+            "\"imageBase64\":\"$imageBase64\"," +
+            "\"photoSha256\":\"${MiniJson.escape(photoSha256Hex)}\"," +
+            "\"photoCapturedAtEpochMs\":$photoCapturedAtEpochMs," +
+            "\"deviceKeyId\":\"${MiniJson.escape(biometricProof.deviceKeyId)}\"," +
+            "\"publicKeySpkiBase64\":\"${MiniJson.escape(biometricProof.publicKeySpkiBase64)}\"," +
+            "\"signedPayload\":\"${MiniJson.escape(biometricProof.signedPayload)}\"," +
+            "\"biometricSignatureBase64\":\"${MiniJson.escape(biometricProof.signatureBase64)}\"," +
+            "\"biometricType\":\"${MiniJson.escape(biometricProof.biometricType)}\"" +
+            "}"
+        val res = executeJsonRequest(baseUrl, "/api/auth/owner/verify-step-up", "POST", body, bearerToken = "")
+        if (!res.success || res.data == null) {
+            return EmergencyApiResult(false, res.statusCode, null, res.message)
+        }
+        val obj = try {
+            MiniJson.parseObject(res.data)
+        } catch (_: Exception) {
+            return EmergencyApiResult(false, 502, null, "Invalid step-up response from backend.")
+        }
+        val verified = (obj["verified"] as? Boolean) ?: false
+        val serverRole = EmergencyAccountRole.fromServerCode(obj["role"]?.toString())
+        val ownerToken = obj["ownerAccessToken"]?.toString().orEmpty()
+        if (!verified || serverRole != EmergencyAccountRole.OWNER || ownerToken.isBlank()) {
+            val reason = obj["message"]?.toString()?.takeIf { it.isNotBlank() }
+                ?: "Owner step-up verification failed on server. Access remains locked."
+            return EmergencyApiResult(false, 403, null, reason)
+        }
+        val permCodes = (obj["permissions"] as? List<*>).orEmpty().mapNotNull { it?.toString() }
+        val permissions = EmergencySecurityPolicy.extractPermissionsForVerifiedRole(serverRole, permCodes)
+        val now = System.currentTimeMillis()
+        val expiresAt = obj["expiresAtEpochMs"]?.toString()?.toLongOrNull()
+            ?: (now + 30 * 60 * 1000L) // Default 30-min short-lived owner token
+        val photoUrl = obj["profilePhotoUrl"]?.toString().orEmpty()
+        val safePhotoUrl = if (photoUrl.isNotBlank()) {
+            InputSanitizer.validateSafeHttpsUrl(photoUrl).getOrDefault("https://verified-step-up.local/live-capture")
+        } else {
+            "https://verified-step-up.local/live-capture"
+        }
+        val session = EmergencySession(
+            userId = obj["userId"]?.toString()?.takeIf { it.isNotBlank() } ?: "owner-verified",
+            businessName = obj["businessName"]?.toString()?.takeIf { it.isNotBlank() } ?: challenge.businessName,
+            email = obj["email"]?.toString()?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: challenge.email,
+            role = EmergencyAccountRole.OWNER,
+            permissions = permissions,
+            profilePhotoUrl = safePhotoUrl,
+            immutableDomain = EmergencySecurityPolicy.enforceImmutableDomain(obj["domain"]?.toString() ?: challenge.domain),
+            accessToken = ownerToken,
+            expiresAtEpochMs = expiresAt,
+            tokenRevoked = false,
+            serverVerifiedAtEpochMs = now,
+            lockedByBiometric = false,
+            ownerPhotoVerifiedAtEpochMs = now,
+            ownerBiometricVerifiedAtEpochMs = now
+        )
+        return EmergencyApiResult(true, res.statusCode, session, "Owner verified by server. Owner controls unlocked.")
+    }
+
+    /**
+     * Legacy parser helper kept pure and testable for unit tests.
+     */
+    internal fun parseLoginOutcome(
+        rawJson: String,
+        fallbackBusinessName: String,
+        fallbackEmail: String,
+        isSignUp: Boolean = false
+    ): EmergencyApiResult<EmergencyLoginOutcome> {
+        val obj = try {
+            MiniJson.parseObject(rawJson)
+        } catch (_: Exception) {
+            return EmergencyApiResult(false, 502, null, "Backend returned invalid JSON.")
+        }
+        val role = EmergencyAccountRole.fromServerCode(obj["role"]?.toString())
+        val bizName = obj["businessName"]?.toString()?.takeIf { it.isNotBlank() } ?: fallbackBusinessName
+        val email = obj["email"]?.toString()?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: fallbackEmail
+        val domain = EmergencySecurityPolicy.enforceImmutableDomain(obj["domain"]?.toString())
+
+        if (role == EmergencyAccountRole.OWNER && !isSignUp) {
+            val emailMatched = (obj["emailMatched"] as? Boolean) ?: false
+            val passwordMatched = (obj["passwordMatched"] as? Boolean) ?: false
+            val stepUpRequired = (obj["stepUpRequired"] as? Boolean) ?: true
+            val challengeId = obj["challengeId"]?.toString().orEmpty()
+            val challengeNonce = obj["challengeNonce"]?.toString().orEmpty()
+            val expiresAt = obj["challengeExpiresAtEpochMs"]?.toString()?.toLongOrNull()
+                ?: (System.currentTimeMillis() + 5 * 60 * 1000L) // Default 5-min short-lived challenge
+
+            // Strictly fail closed: NEVER accept an ownerAccessToken directly from login without step-up!
+            if (!emailMatched || !passwordMatched || !stepUpRequired || challengeId.isBlank()) {
+                return EmergencyApiResult(
+                    false,
+                    403,
+                    null,
+                    "Server did not issue a valid Owner step-up challenge. Access remains locked."
+                )
+            }
+            val challenge = OwnerStepUpChallengeData(
+                businessName = bizName,
+                email = email,
+                challengeId = challengeId,
+                challengeNonce = challengeNonce,
+                expiresAtEpochMs = expiresAt,
+                emailMatched = true,
+                passwordMatched = true,
+                stepUpRequired = true,
+                domain = domain
+            )
+            return EmergencyApiResult(
+                true,
+                200,
+                EmergencyLoginOutcome.OwnerStepUpChallenge(challenge),
+                "Owner email & password verified. Complete live photograph and biometric verification to unlock Owner controls."
+            )
+        }
+
+        // Public session (fail-closed: never grants owner permissions even if payload includes permission names)
+        val token = obj["accessToken"]?.toString()
+            ?: obj["sessionToken"]?.toString()
+            ?: ""
+        val userId = obj["userId"]?.toString()?.takeIf { it.isNotBlank() }
+            ?: "public-${EmergencySecurityPolicy.computeAccountKey(email).take(12)}"
+        if (token.isBlank()) {
+            return EmergencyApiResult(false, 502, null, "Backend did not return a valid public session token.")
+        }
+        val expiresAt = obj["expiresAtEpochMs"]?.toString()?.toLongOrNull()
+            ?: (System.currentTimeMillis() + 60 * 60 * 1000L)
+        val session = EmergencySession(
+            userId = userId,
+            businessName = bizName,
+            email = email,
+            role = EmergencyAccountRole.PUBLIC_USER,
+            permissions = emptySet(),
+            profilePhotoUrl = obj["profilePhotoUrl"]?.toString().orEmpty(),
+            immutableDomain = domain,
+            accessToken = token,
+            expiresAtEpochMs = expiresAt,
+            tokenRevoked = false,
+            serverVerifiedAtEpochMs = System.currentTimeMillis(),
+            lockedByBiometric = false,
+            ownerPhotoVerifiedAtEpochMs = 0L,
+            ownerBiometricVerifiedAtEpochMs = 0L
+        )
+        return EmergencyApiResult(
+            true,
+            200,
+            EmergencyLoginOutcome.PublicSession(session),
+            "Signed in as Public User."
+        )
     }
 
     suspend fun requestPasswordReset(
@@ -125,55 +311,6 @@ object EmergencyServiceApiClient {
         )
     }
 
-    /**
-     * Dedicated server-side Owner photograph identity verification.
-     * Strictly HTTPS-only, enforces MIME and 2 MB cap, and fails closed unless the server returns verified=true
-     * together with a valid HTTPS photo URL.
-     */
-    suspend fun verifyOwnerPhotoIdentity(
-        baseUrl: String,
-        bearerToken: String,
-        accountKey: String,
-        mimeType: String,
-        bytes: ByteArray
-    ): EmergencyApiResult<String> {
-        if (bearerToken.isBlank()) {
-            return EmergencyApiResult(false, 401, null, "Sign in with your verified Owner credentials first.")
-        }
-        if (!EmergencySecurityPolicy.isSafePhotoMime(mimeType)) {
-            return EmergencyApiResult(false, 400, null, "Only JPEG, PNG, or WEBP photographs are supported.")
-        }
-        if (bytes.isEmpty() || bytes.size > EmergencySecurityPolicy.MAX_PROFILE_PHOTO_BYTES) {
-            return EmergencyApiResult(false, 413, null, "Verification photograph must be between 1 byte and 2 MB.")
-        }
-        val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-        val body = "{" +
-            "\"accountKey\":\"${MiniJson.escape(accountKey)}\"," +
-            "\"mimeType\":\"${MiniJson.escape(mimeType)}\"," +
-            "\"imageBase64\":\"$base64\"" +
-            "}"
-        val res = executeJsonRequest(baseUrl, "/api/emergency/auth/verify-owner-photo", "POST", body, bearerToken)
-        if (!res.success || res.data == null) {
-            return EmergencyApiResult(false, res.statusCode, null, res.message)
-        }
-        val obj = MiniJson.parseObject(res.data)
-        val verified = (obj["verified"] as? Boolean) ?: false
-        if (!verified) {
-            val reason = obj["message"]?.toString()?.takeIf { it.isNotBlank() }
-                ?: "Owner photograph could not be verified by the server."
-            return EmergencyApiResult(false, 403, null, reason)
-        }
-        val photoUrl = obj["profilePhotoUrl"]?.toString().orEmpty()
-        val safeUrl = InputSanitizer.validateSafeHttpsUrl(photoUrl).getOrElse {
-            return EmergencyApiResult(false, 502, null, "Backend returned an invalid verified photo URL.")
-        }
-        return EmergencyApiResult(true, res.statusCode, safeUrl, "Owner photograph verified by server.")
-    }
-
-    /**
-     * Step-up PIN/OTP verification before replacing the registered Owner reference photo.
-     * Strictly server-verified over HTTPS; returns a short-lived step-up token on success.
-     */
     suspend fun verifyOwnerPinOrOtp(
         baseUrl: String,
         bearerToken: String,
@@ -196,10 +333,6 @@ object EmergencyServiceApiClient {
         return EmergencyApiResult(true, res.statusCode, stepUpToken, "PIN/OTP verified. You may now upload or capture the new reference photo.")
     }
 
-    /**
-     * Replaces the registered Owner reference photo on the server while recording the previous
-     * photo URL in the audit log. Requires both an active Owner bearer token and a PIN/OTP step-up token.
-     */
     suspend fun replaceOwnerReferencePhoto(
         baseUrl: String,
         bearerToken: String,
@@ -244,7 +377,7 @@ object EmergencyServiceApiClient {
         val record = OwnerPhotoAuditRecord(
             auditId = obj["auditId"]?.toString()?.takeIf { it.isNotBlank() } ?: "PHO-${System.currentTimeMillis()}",
             accountKey = accountKey,
-            previousPhotoUrl = previousPhotoUrl.ifBlank { EmergencySecurityPolicy.OWNER_REFERENCE_IMAGE_NAME },
+            previousPhotoUrl = previousPhotoUrl.ifBlank { "server-archived-reference" },
             newPhotoUrl = safeNewUrl,
             replacedAtEpochMs = System.currentTimeMillis(),
             verificationMethod = verificationMethod,
@@ -253,10 +386,6 @@ object EmergencyServiceApiClient {
         return EmergencyApiResult(true, res.statusCode, record, "Owner reference photo updated and previous record archived for audit.")
     }
 
-    /**
-     * Synchronizes public/owner mode state with separate server security layers.
-     * Never transmits private credentials or confidential Owner settings in Public Mode.
-     */
     suspend fun syncOperatingModes(
         baseUrl: String,
         bearerToken: String,
@@ -438,49 +567,6 @@ object EmergencyServiceApiClient {
             status = "RESTORED"
         )
         return EmergencyApiResult(true, res.statusCode, snapshot, "Account backup restored and verified by server.")
-    }
-
-    private fun parseSessionResponse(
-        rawJson: String,
-        fallbackBusinessName: String,
-        fallbackEmail: String
-    ): EmergencyApiResult<EmergencySession> {
-        val obj = MiniJson.parseObject(rawJson)
-        val token = obj["accessToken"]?.toString().orEmpty()
-        val userId = obj["userId"]?.toString().orEmpty()
-        if (token.isBlank() || userId.isBlank()) {
-            return EmergencyApiResult(false, 502, null, "Backend did not return a valid session token.")
-        }
-        val role = EmergencyAccountRole.fromServerCode(obj["role"]?.toString())
-        val permCodes = (obj["permissions"] as? List<*>).orEmpty().mapNotNull { it?.toString() }
-        val expiresAt = obj["expiresAtEpochMs"]?.toString()?.toLongOrNull()
-            ?: (System.currentTimeMillis() + 60 * 60 * 1000L) // Default 1-hour expiry if omitted
-        val photoUrl = obj["profilePhotoUrl"]?.toString().orEmpty()
-        val photoVerified = (obj["photoVerified"] as? Boolean) ?: false
-        val parsedPhotoTs = obj["ownerPhotoVerifiedAtEpochMs"]?.toString()?.toLongOrNull() ?: 0L
-        val verifiedAt = System.currentTimeMillis()
-        val session = EmergencySession(
-            userId = userId,
-            businessName = obj["businessName"]?.toString()?.takeIf { it.isNotBlank() } ?: fallbackBusinessName,
-            email = obj["email"]?.toString()?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: fallbackEmail,
-            role = role,
-            permissions = EmergencySecurityPolicy.extractPermissionsForVerifiedRole(role, permCodes),
-            profilePhotoUrl = photoUrl,
-            immutableDomain = EmergencySecurityPolicy.enforceImmutableDomain(obj["domain"]?.toString()),
-            accessToken = token,
-            expiresAtEpochMs = expiresAt,
-            tokenRevoked = false,
-            serverVerifiedAtEpochMs = verifiedAt,
-            lockedByBiometric = false,
-            ownerPhotoVerifiedAtEpochMs = if (role == EmergencyAccountRole.OWNER && photoUrl.isNotBlank() && photoVerified) {
-                parsedPhotoTs.takeIf { it > 0L } ?: verifiedAt
-            } else {
-                0L
-            },
-            // Always require fresh device biometric confirmation after sign-in.
-            ownerBiometricVerifiedAtEpochMs = 0L
-        )
-        return EmergencyApiResult(true, 200, session, "Signed in as ${role.displayLabel}.")
     }
 
     private suspend fun executeJsonRequest(

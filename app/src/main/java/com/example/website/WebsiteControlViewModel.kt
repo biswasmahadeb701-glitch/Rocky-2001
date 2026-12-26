@@ -78,9 +78,26 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
     private val wDao = db.websiteControlDao()
     private val sDao = db.subhomDao()
     private val prefs = AppPreferences(application)
+    private val voiceLockRepo = com.example.voicelock.EmergencyVoiceLockRepository(db.emergencyLockDao())
 
     val settings: StateFlow<UserSettingsState> = prefs.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserSettingsState())
+
+    /** Public-safe maintenance countdown state (zero Owner Verification info). */
+    val publicMaintenanceState: StateFlow<com.example.voicelock.PublicMaintenanceTimerState> =
+        voiceLockRepo.observePublicMaintenanceState()
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5000),
+                com.example.voicelock.PublicMaintenanceTimerState()
+            )
+
+    fun refreshPublicMaintenanceStatus() {
+        val baseUrl = settings.value.websiteApiBaseUrl
+        viewModelScope.launch {
+            voiceLockRepo.refreshPublicStatus(baseUrl)
+        }
+    }
 
     val infraRecords: StateFlow<List<WebsiteInfraEntity>> = wDao.observeInfraRecords()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -131,10 +148,13 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
 
     /**
      * True ONLY when user is logged in, backend role === "owner", remote feature flag
-     * show_website_control === true, and optional owner email/device allowlists match.
+     * show_website_control === true, optional owner email/device allowlists match,
+     * AND Website Control is NOT currently locked by Emergency Voice Lock.
      */
-    val canAccessWebsiteControl: StateFlow<Boolean> = settings
-        .map { s ->
+    val canAccessWebsiteControl: StateFlow<Boolean> = combine(settings, publicMaintenanceState) { s, pub ->
+        if (pub.countdown().isActive) {
+            false
+        } else {
             WebsiteControlAccessGate.canShowWebsiteControl(
                 isLoggedIn = s.isLoggedIn,
                 userRole = s.userRole,
@@ -145,7 +165,7 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
                 allowedDeviceIdsCsv = s.allowedOwnerDeviceIdsCsv
             )
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     private val _session = MutableStateFlow(AdminSessionState())
     val session: StateFlow<AdminSessionState> = _session.asStateFlow()
@@ -912,6 +932,10 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private suspend fun syncEndpointIfConfigured(path: String, jsonBody: String): String {
+        val lockSnap = voiceLockRepo.getSnapshot()
+        if (com.example.voicelock.EmergencyVoiceLockPolicy.isWebsiteControlLocked(lockSnap)) {
+            return "Blocked: Website Control is temporarily locked."
+        }
         val s = settings.value
         val baseUrl = s.websiteApiBaseUrl
         if (baseUrl.isBlank()) return "Local Sync Mode (connect HTTPS API in Security)"

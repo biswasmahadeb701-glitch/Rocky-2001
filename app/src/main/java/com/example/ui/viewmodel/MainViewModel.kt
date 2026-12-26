@@ -62,6 +62,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = AppPreferences(application)
     private val inventoryRepo = InventoryRepository(db.productDao())
     private val repo = SubhomRepository(db.subhomDao(), prefs, inventoryRepo)
+    private val splitConfigStore = com.example.gstsplit.SplitTaxConfigStore(application)
+    val splitTaxRepo = com.example.gstsplit.SplitProfileAndTaxRepository(db.splitDao(), splitConfigStore)
     private val updateManager = AppUpdateManager(application)
     private var downloadJob: Job? = null
 
@@ -425,6 +427,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 paymentMethod = paymentMethod,
                 sellerGstinOrEid = gstOrEid
             )
+            recordOrderInSplitTablesIfEnabled(
+                order = order,
+                gstRatePercent = product.gstRatePercent,
+                isResellerOrder = true
+            )
             val earnedProfit = ResellCalculator.round2(resellProduct.profitMarginInr * quantity)
             if (paymentMethod == "UPI" && currentSettings.upiSoundEnabled) {
                 DeviceActions.playVerifiedPaymentChime(isUpi = true, tonePreset = currentSettings.soundTone)
@@ -523,6 +530,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 paymentMethod = paymentMethod,
                 sellerGstinOrEid = gstOrEid
             )
+            val avgGstRate = currentCart.firstOrNull()?.gstRatePercent ?: 12
+            val isResell = currentCart.any { it.resellerMarginInr > 0.0 }
+            recordOrderInSplitTablesIfEnabled(
+                order = order,
+                gstRatePercent = avgGstRate,
+                isResellerOrder = isResell
+            )
+            val hideBills = com.example.gstsplit.SplitAccessGuard.shouldHideBillsForCaller(
+                role = currentSplitRole(),
+                config = splitTaxConfig.value
+            )
             val isUpiOrOnline = paymentMethod == "UPI"
             if (isUpiOrOnline && currentSettings.upiSoundEnabled) {
                 DeviceActions.playVerifiedPaymentChime(isUpi = true, tonePreset = currentSettings.soundTone)
@@ -530,13 +548,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 DeviceActions.playVerifiedPaymentChime(isUpi = false, tonePreset = currentSettings.soundTone)
             }
             if (currentSettings.orderConfirmNotif) {
+                val notifBody = if (hideBills) {
+                    "₹${order.totalAmountInr.toInt()} via $paymentMethod"
+                } else {
+                    "₹${order.totalAmountInr.toInt()} via $paymentMethod • Invoice ${order.gstInvoiceNumber}"
+                }
                 DeviceActions.showLocalNotification(
                     getApplication(),
                     "Order Confirmed • ${order.orderNumber}",
-                    "₹${order.totalAmountInr.toInt()} via $paymentMethod • Invoice ${order.gstInvoiceNumber}"
+                    notifBody
                 )
             }
-            emitToast("Order ${order.orderNumber} confirmed! GST Bill ready.")
+            emitToast(
+                if (hideBills) "Order ${order.orderNumber} confirmed!"
+                else "Order ${order.orderNumber} confirmed! GST Bill ready."
+            )
         }
     }
 
@@ -627,15 +653,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         verificationStatus = if (existing.verificationStatus == "Verified") "Verified" else "Saved"
                     )
                     repo.saveSupplierProfile(updated)
-                    val label = if (result.category == com.example.data.repository.GstUserCategory.BUSINESSMAN) {
-                        val who = if (result.holderName.isNotBlank()) "${result.holderName} • " else ""
-                        "GST details saved for Businessman (${who}${result.gstin})"
+                    val activeConfig = splitTaxConfig.value
+                    if (activeConfig.splitSaveEnabled) {
+                        val userId = currentSplitUserId()
+                        val callerRole = currentSplitRole()
+                        val splitResult = if (result.category == com.example.data.repository.GstUserCategory.BUSINESSMAN) {
+                            splitTaxRepo.saveBusinessProfile(
+                                actorRole = callerRole,
+                                actorUserId = userId,
+                                targetUserId = userId,
+                                gstHolderName = result.holderName.ifBlank { updated.supplierName.ifBlank { settings.value.userName } },
+                                gstNumber = result.gstin
+                            )
+                        } else {
+                            splitTaxRepo.saveStudentProfile(
+                                actorRole = callerRole,
+                                actorUserId = userId,
+                                targetUserId = userId,
+                                studentName = result.holderName.ifBlank { updated.supplierName.ifBlank { settings.value.userName } },
+                                enrolmentId = result.enrolmentId
+                            )
+                        }
+                        splitResult.onFailure { err ->
+                            emitToast(err.message ?: "Unable to save profile.")
+                            onSaved(false)
+                            return@launch
+                        }
+                        emitToast(com.example.gstsplit.SplitProfilePolicy.SAVED_SUCCESS_MESSAGE)
+                        onSaved(true)
                     } else {
-                        val who = if (result.holderName.isNotBlank()) "${result.holderName} • " else ""
-                        "Enrolment details saved for Student (${who}${result.enrolmentId})"
+                        val label = if (result.category == com.example.data.repository.GstUserCategory.BUSINESSMAN) {
+                            val who = if (result.holderName.isNotBlank()) "${result.holderName} • " else ""
+                            "GST details saved for Businessman (${who}${result.gstin})"
+                        } else {
+                            val who = if (result.holderName.isNotBlank()) "${result.holderName} • " else ""
+                            "Enrolment details saved for Student (${who}${result.enrolmentId})"
+                        }
+                        emitToast(label)
+                        onSaved(true)
                     }
-                    emitToast(label)
-                    onSaved(true)
                 }
             }
         }
@@ -2238,5 +2294,129 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             emitToast("Published config v${published.configVersion} ($sourceLabel)")
         }
+    }
+
+    // Separate Split Profile, GST Privacy & Admin-Only Reporting Integration
+    val splitTaxConfig: StateFlow<com.example.gstsplit.SplitTaxConfig> = splitTaxRepo.configFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.gstsplit.SplitTaxConfig())
+
+    val splitBusinessProfiles: StateFlow<List<com.example.gstsplit.BusinessProfileEntity>> =
+        splitTaxRepo.observeAllBusinessProfiles()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val splitStudentProfiles: StateFlow<List<com.example.gstsplit.StudentProfileEntity>> =
+        splitTaxRepo.observeAllStudentProfiles()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val splitSalesRecords: StateFlow<List<com.example.gstsplit.SalesRecordEntity>> =
+        splitTaxRepo.observeAdminSalesRecords()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val splitPayoutLogs: StateFlow<List<com.example.gstsplit.PayoutCommissionLogEntity>> =
+        splitTaxRepo.observeAdminPayoutLogs()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val splitGstBills: StateFlow<List<com.example.gstsplit.GstBillEntity>> =
+        splitTaxRepo.observeAdminGstBills()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _selectedSplitReportMonth = MutableStateFlow(com.example.gstsplit.SplitProfilePolicy.monthKeyFromMillis())
+    val selectedSplitReportMonth: StateFlow<String> = _selectedSplitReportMonth.asStateFlow()
+
+    val adminMonthlyGstBundle: StateFlow<com.example.gstsplit.MonthlyAdminGstBundle> = combine(
+        selectedSplitReportMonth,
+        splitSalesRecords,
+        splitPayoutLogs,
+        splitGstBills
+    ) { month, sales, payouts, bills ->
+        com.example.gstsplit.AdminGstReportGenerator.buildMonthlyBundle(month, sales, payouts, bills)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        com.example.gstsplit.AdminGstReportGenerator.buildMonthlyBundle(
+            com.example.gstsplit.SplitProfilePolicy.monthKeyFromMillis(),
+            emptyList(),
+            emptyList(),
+            emptyList()
+        )
+    )
+
+    fun currentSplitRole(): com.example.gstsplit.SplitAccessRole =
+        com.example.gstsplit.SplitAccessRole.fromSession(
+            adminUnlocked = adminController.adminUnlocked.value,
+            userRole = settings.value.userRole
+        )
+
+    private fun currentSplitUserId(): String =
+        settings.value.userEmail.trim().lowercase().ifBlank { "local_user" }
+
+    fun setSplitReportMonth(monthKey: String) {
+        if (Regex("^\\d{4}-\\d{2}$").matches(monthKey)) {
+            _selectedSplitReportMonth.value = monthKey
+        } else {
+            emitToast("Enter month as YYYY-MM (e.g., 2026-12)")
+        }
+    }
+
+    fun updateSplitTaxFlags(
+        splitSaveEnabled: Boolean,
+        hideUserBills: Boolean,
+        adminOnlyReports: Boolean
+    ) {
+        if (com.example.gstsplit.SplitAccessGuard.requireAdmin(currentSplitRole(), "split_tax_config").isFailure) {
+            emitToast("Admin authentication required to change configuration flags.")
+            return
+        }
+        viewModelScope.launch(safeExceptionHandler) {
+            val updated = splitTaxRepo.updateConfigFlags(splitSaveEnabled, hideUserBills, adminOnlyReports)
+            emitToast("Configuration updated (configVersion v${updated.configVersion})")
+        }
+    }
+
+    fun resetSplitTaxToLegacyMode() {
+        updateSplitTaxFlags(
+            splitSaveEnabled = false,
+            hideUserBills = false,
+            adminOnlyReports = false
+        )
+    }
+
+    fun exportAdminMonthlyGstCsv(): String? {
+        val role = currentSplitRole()
+        val cfg = splitTaxConfig.value
+        if (!com.example.gstsplit.SplitAccessGuard.canReadAdminFinancials(role, cfg)) {
+            emitToast("Access denied: GST reports are Admin-only.")
+            return null
+        }
+        return com.example.gstsplit.AdminGstReportGenerator.exportMonthlyCsv(adminMonthlyGstBundle.value)
+    }
+
+    private suspend fun recordOrderInSplitTablesIfEnabled(
+        order: OrderEntity,
+        gstRatePercent: Int,
+        isResellerOrder: Boolean
+    ) {
+        if (!splitTaxConfig.value.splitSaveEnabled) return
+        val supplier = supplierProfile.value
+        val profileType = when {
+            supplier?.hasGst == false && supplier.enrolmentId.isNotBlank() ->
+                com.example.gstsplit.SplitProfileType.STUDENT
+            else -> com.example.gstsplit.SplitProfileType.BUSINESS
+        }
+        val activeGstin = if (profileType == com.example.gstsplit.SplitProfileType.BUSINESS) {
+            supplier?.gstin.orEmpty()
+        } else {
+            ""
+        }
+        splitTaxRepo.recordOrderIntoSplitTables(
+            order = order,
+            userId = currentSplitUserId(),
+            userName = supplier?.supplierName?.ifBlank { settings.value.userName } ?: settings.value.userName,
+            profileType = profileType,
+            businessGstin = activeGstin,
+            buyerGstin = "",
+            gstRatePercent = gstRatePercent,
+            isResellerOrder = isResellerOrder
+        )
     }
 }

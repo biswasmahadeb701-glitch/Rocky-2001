@@ -44,7 +44,9 @@ import com.example.media.MediaStorageHelper
 import com.example.media.ProductListingValidation
 import com.example.media.ProductListingValidator
 import com.example.media.UploadStatus
+import com.example.ui.components.MediaAccessPermissionsCard
 import com.example.ui.components.MediaPreviewDialog
+import com.example.ui.components.MediaUploadStudioCard
 import com.example.ui.components.openAppPermissionSettings
 import com.example.ui.theme.*
 import com.example.ui.viewmodel.MainViewModel
@@ -93,6 +95,10 @@ fun ProductListingScreen(
     val productVideos = remember(listingMedia) {
         listingMedia.filter { it.mediaType == MediaKind.VIDEO.name }
     }
+    val productAudio = remember(listingMedia) {
+        listingMedia.filter { it.mediaType == MediaKind.AUDIO.name }
+    }
+    var showStudioPermissions by remember { mutableStateOf(false) }
 
     // Launchers
     val galleryMultiLauncher = rememberLauncherForActivityResult(
@@ -348,7 +354,7 @@ fun ProductListingScreen(
                 }
             }
 
-            // 2. Quick Upload & Capture Options
+            // 2. Full Media Upload & Publisher Studio (Camera, Gallery, File Manager, Video & Audio)
             Card(
                 colors = CardDefaults.cardColors(containerColor = SurfaceWhite),
                 border = BorderStroke(1.dp, CardBorder),
@@ -356,8 +362,8 @@ fun ProductListingScreen(
                 modifier = Modifier.testTag("listing_upload_options_card")
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Upload Product Photos & Videos", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MagentaPrimary)
-                    Text("Capture with camera or choose multiple photos & videos from Gallery or File Manager.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    Text("Studio Media & Publisher", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MagentaPrimary)
+                    Text("Capture photos/videos, record audio, or pick multiple assets from Gallery & File Manager directly inside Studio.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         UploadOptionButton(
@@ -392,9 +398,60 @@ fun ProductListingScreen(
                             label = "Upload Files",
                             testTag = "listing_files_btn",
                             modifier = Modifier.weight(1f),
-                            onClick = { fileManagerLauncher.launch(arrayOf("image/*", "video/*")) }
+                            onClick = { fileManagerLauncher.launch(arrayOf("image/*", "video/*", "audio/*")) }
                         )
                     }
+
+                    OutlinedButton(
+                        onClick = { showStudioPermissions = !showStudioPermissions },
+                        border = BorderStroke(1.dp, MagentaPrimary.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("studio_toggle_media_permissions_btn")
+                    ) {
+                        Icon(Icons.Outlined.Security, contentDescription = null, tint = MagentaPrimary, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (showStudioPermissions) "Hide Media Access & Permissions" else "Media Access & Permissions",
+                            color = MagentaPrimary
+                        )
+                    }
+                    if (showStudioPermissions) {
+                        MediaAccessPermissionsCard(
+                            permCameraRequested = settings.permCameraRequested,
+                            permMicRequested = settings.permMicRequested,
+                            stagedCount = listingMedia.size,
+                            onMarkPermissionRequested = { cam, mic ->
+                                viewModel.markMediaPermissionRequested(camera = cam, mic = mic)
+                            },
+                            onStageUris = { uris, forced -> viewModel.stageMediaUris(uris, forced, productId = editingDraftId) },
+                            onStageRecordedAudio = { viewModel.stageRecordedAudio(it) },
+                            onShowMessage = { viewModel.emitToast(it) },
+                            onOpenProductUpload = null
+                        )
+                    }
+
+                    MediaUploadStudioCard(
+                        assets = listingMedia,
+                        onStageUris = { uris, forced -> viewModel.stageMediaUris(uris, forced, productId = editingDraftId) },
+                        onStageRecordedAudio = { viewModel.stageRecordedAudio(it) },
+                        onUploadAll = { viewModel.uploadAllQueuedMedia() },
+                        onCancelUpload = { viewModel.cancelMediaUpload(it) },
+                        onRetryUpload = { viewModel.retryMediaUpload(it) },
+                        onReplaceAsset = { id, newUri -> viewModel.replaceMediaAsset(id, newUri) },
+                        onDeleteAsset = { viewModel.deleteMediaAsset(it) },
+                        onShowMessage = { viewModel.emitToast(it) },
+                        cameraEnabled = settings.mediaCameraEnabled,
+                        galleryEnabled = settings.mediaGalleryEnabled,
+                        fileManagerEnabled = settings.mediaFileManagerEnabled,
+                        videoRecordEnabled = settings.mediaVideoRecordEnabled,
+                        audioRecordEnabled = settings.mediaAudioRecordEnabled,
+                        onConfirmPublishPublicly = { ids -> viewModel.confirmPublishMediaPublicly(ids) },
+                        onMarkPermissionRequested = { cam, mic ->
+                            viewModel.markMediaPermissionRequested(camera = cam, mic = mic)
+                        }
+                    )
                 }
             }
 
@@ -476,6 +533,32 @@ fun ProductListingScreen(
                     }
                 }
             )
+
+            // 4b. Product Audio Clips Section (from Studio Audio Publisher / File Manager)
+            if (productAudio.isNotEmpty()) {
+                ListingMediaSectionCard(
+                    title = "Product Audio (${productAudio.size})",
+                    emptyText = "No audio clips attached yet.",
+                    assets = productAudio,
+                    onPreview = { previewAsset = it },
+                    onReplace = { asset ->
+                        replaceTargetId = asset.id
+                        replaceMediaLauncher.launch(arrayOf("audio/*"))
+                    },
+                    onRemove = { viewModel.deleteMediaAsset(it) },
+                    onRetry = { viewModel.retryMediaUpload(it.id) },
+                    addActions = {
+                        OutlinedButton(
+                            onClick = { fileManagerLauncher.launch(arrayOf("audio/*")) },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Icon(Icons.Outlined.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp), tint = MagentaPrimary)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add Audio", color = MagentaPrimary, fontSize = 12.sp)
+                        }
+                    }
+                )
+            }
 
             // 5. Product Information Form
             Card(

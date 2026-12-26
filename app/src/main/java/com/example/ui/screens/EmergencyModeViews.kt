@@ -150,7 +150,7 @@ fun EmergencyOperatingModeBannerCard(
                         )
                     }
                     Text(
-                        text = "Reference Photo: ${EmergencySecurityPolicy.OWNER_REFERENCE_IMAGE_NAME} • Approved Owner: ${EmergencySecurityPolicy.APPROVED_OWNER_NAME}",
+                        text = "Identity Verification: Server-verified live camera & hardware biometric proof",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
                     )

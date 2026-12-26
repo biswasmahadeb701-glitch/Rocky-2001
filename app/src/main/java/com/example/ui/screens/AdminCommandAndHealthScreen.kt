@@ -50,7 +50,14 @@ fun AdminCommandAndHealthScreen(
     val chatHistory by controller.chatHistory.collectAsStateWithLifecycle()
     val diagnosingLogId by controller.diagnosingLogId.collectAsStateWithLifecycle()
 
-    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
+    val splitConfig by viewModel.splitTaxConfig.collectAsStateWithLifecycle()
+    val splitBizProfiles by viewModel.splitBusinessProfiles.collectAsStateWithLifecycle()
+    val splitStudentProfiles by viewModel.splitStudentProfiles.collectAsStateWithLifecycle()
+    val splitGstBills by viewModel.splitGstBills.collectAsStateWithLifecycle()
+    val splitReportMonth by viewModel.selectedSplitReportMonth.collectAsStateWithLifecycle()
+    val adminGstBundle by viewModel.adminMonthlyGstBundle.collectAsStateWithLifecycle()
+
+    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -96,10 +103,11 @@ fun AdminCommandAndHealthScreen(
                     onSubmitPin = { pin -> controller.unlockOrSetupAdminPin(pin, settings.adminPinHash) }
                 )
             } else {
-                TabRow(
+                ScrollableTabRow(
                     selectedTabIndex = selectedTab,
                     containerColor = MaterialTheme.colorScheme.surface,
-                    contentColor = MaterialTheme.colorScheme.primary
+                    contentColor = MaterialTheme.colorScheme.primary,
+                    edgePadding = 8.dp
                 ) {
                     Tab(
                         selected = selectedTab == 0,
@@ -118,6 +126,13 @@ fun AdminCommandAndHealthScreen(
                         onClick = { selectedTab = 2 },
                         text = { Text("Checkpoints (${checkpoints.size})", maxLines = 1) },
                         icon = { Icon(Icons.Outlined.History, contentDescription = null) }
+                    )
+                    Tab(
+                        selected = selectedTab == 3,
+                        onClick = { selectedTab = 3 },
+                        text = { Text("GST Reports", maxLines = 1) },
+                        icon = { Icon(Icons.Outlined.ReceiptLong, contentDescription = null) },
+                        modifier = Modifier.testTag("admin_gst_reports_tab_btn")
                     )
                 }
 
@@ -148,9 +163,23 @@ fun AdminCommandAndHealthScreen(
                         onDiagnoseLogWithAi = { controller.diagnoseLogWithAi(it) },
                         onCheckAppUpdate = { viewModel.checkForAppUpdate(manual = true) }
                     )
-                    else -> CheckpointsRollbackTab(
+                    2 -> CheckpointsRollbackTab(
                         checkpoints = checkpoints,
                         onRestoreCheckpoint = { controller.restoreCheckpoint(it) }
+                    )
+                    else -> com.example.gstsplit.AdminGstReportsTab(
+                        config = splitConfig,
+                        selectedMonth = splitReportMonth,
+                        businessProfiles = splitBizProfiles,
+                        studentProfiles = splitStudentProfiles,
+                        gstBills = splitGstBills,
+                        bundle = adminGstBundle,
+                        onUpdateFlags = { splitSave, hideBills, adminOnly ->
+                            viewModel.updateSplitTaxFlags(splitSave, hideBills, adminOnly)
+                        },
+                        onResetLegacyMode = { viewModel.resetSplitTaxToLegacyMode() },
+                        onSelectMonth = { viewModel.setSplitReportMonth(it) },
+                        onExportCsv = { viewModel.exportAdminMonthlyGstCsv() }
                     )
                 }
             }
