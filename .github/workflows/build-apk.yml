@@ -15,7 +15,7 @@ on:
         default: true
         type: boolean
       release_tag:
-        description: "Release tag name (e.g., v1.0.31)"
+        description: "Release tag name (e.g., v1.0.41)"
         required: false
         default: ""
         type: string
@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   build-android-apk:
-    name: Build Release APK & Upload Artifact
+    name: Build & Publish Android APKs
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -37,30 +37,106 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Cache Android SDK download cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/cache
+          key: ${{ runner.os }}-android-sdk-cache-${{ hashFiles('app/build.gradle.kts', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-android-sdk-cache-
+
+      - name: Set up Android SDK & accept licenses
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Command failed (exit $?): $BASH_COMMAND"' ERR
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            SDK_ROOT="$HOME/Android/Sdk"
+            mkdir -p "$SDK_ROOT"
+          fi
+          echo "Using Android SDK root: $SDK_ROOT"
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            FOUND="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+            if [ -n "$FOUND" ]; then
+              SDKMANAGER="$FOUND"
+            fi
+          fi
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found; downloading official Android command-line tools..."
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            TMP_ZIP="$(mktemp /tmp/cmdline-tools.XXXXXX.zip)"
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$TMP_ZIP"
+            TMP_EXTRACT="$(mktemp -d /tmp/cmdline-extract.XXXXXX)"
+            unzip -q "$TMP_ZIP" -d "$TMP_EXTRACT"
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv "$TMP_EXTRACT/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf "$TMP_ZIP" "$TMP_EXTRACT"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            chmod +x "$SDKMANAGER"
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          # Accept all Android SDK licenses without failing on SIGPIPE from `yes`
+          set +Eeuo pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1
+          set -Eeuo pipefail
+
+          # Install core required SDK packages idempotently
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-36" "build-tools;36.0.0" || \
+            echo "::warning::Base SDK install returned non-zero; continuing with Gradle auto-download."
+
+          # Attempt Android 36.1 minor SDK platform/build-tools if available in sdkmanager channel
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36.1" || \
+            echo "::warning::platforms;android-36.1 not installed via sdkmanager; Gradle will resolve it automatically if needed."
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "build-tools;36.1.0" || \
+            echo "::warning::build-tools;36.1.0 not installed via sdkmanager; using latest available build-tools."
 
       - name: Set up Gradle with dependency caching
         uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
 
       - name: Ensure Gradle wrapper is executable and .env.example exists
+        shell: bash
         run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Command failed (exit $?): $BASH_COMMAND"' ERR
+
           if [ -f gradlew ]; then
             chmod +x gradlew
+          else
+            echo "::error::gradlew not found in repository root"
+            exit 1
           fi
           if [ ! -f .env.example ]; then
             echo "GEMINI_API_KEY=" > .env.example
           fi
+          ./gradlew --version --no-daemon
 
       - name: Sync Android version & build number
         id: auto_version
+        shell: bash
         run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Command failed (exit $?): $BASH_COMMAND"' ERR
+
           chmod +x scripts/bump_version_code.sh
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
@@ -68,22 +144,35 @@ jobs:
           else
             bash scripts/bump_version_code.sh --bump-patch --min-code "${{ github.run_number }}"
           fi
-          FINAL_CODE=$(sed -nE 's/^versionCode=([0-9]+).*/\1/p' version.properties | head -n 1)
-          FINAL_NAME=$(sed -nE 's/^versionName=(.+)$/\1/p' version.properties | head -n 1)
+          FINAL_CODE="$(awk -F= '/^versionCode=/{print $2; exit}' version.properties | tr -d '[:space:]')"
+          FINAL_NAME="$(awk -F= '/^versionName=/{print $2; exit}' version.properties | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -z "$FINAL_CODE" ] || [ -z "$FINAL_NAME" ]; then
+            echo "::error::Failed to read versionCode/versionName from version.properties"
+            exit 1
+          fi
           echo "version_code=$FINAL_CODE" >> "$GITHUB_OUTPUT"
           echo "version_name=$FINAL_NAME" >> "$GITHUB_OUTPUT"
           echo "Building ROCKY Shopping App v$FINAL_NAME (versionCode $FINAL_CODE)"
 
-      - name: Run unit & Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest -PautoVersion=false --no-daemon --stacktrace
+      - name: Run unit tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Command failed (exit $?): $BASH_COMMAND"' ERR
+
+          ./gradlew :app:testDebugUnitTest -PautoVersion=false --no-daemon --stacktrace
 
       - name: Prepare Release Signing Keystore
         id: keystore
+        shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Command failed (exit $?): $BASH_COMMAND"' ERR
+
           KEYSTORE_FILE="${{ github.workspace }}/my-upload-key.jks"
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
@@ -92,7 +181,7 @@ jobs:
             echo "store_password_set=true" >> "$GITHUB_OUTPUT"
             echo "Using official release keystore from GitHub Secrets."
           else
-            TEMP_PASS=$(openssl rand -hex 24)
+            TEMP_PASS="$(openssl rand -hex 24)"
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_FILE" \
               -alias upload \
@@ -104,18 +193,30 @@ jobs:
               -dname "CN=ROCKY Shopping App CI, O=Subhom Bazaar, C=IN"
             echo "::add-mask::$TEMP_PASS"
             echo "CI_TEMP_PASS=$TEMP_PASS" >> "$GITHUB_ENV"
-            echo "signing_mode=ephemeral_ci" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=ephemeral_ci_fallback" >> "$GITHUB_OUTPUT"
             echo "keystore_path=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
             echo "store_password_set=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Release signing secrets not set; built release APK with a temporary CI-only keystore for installation/testing."
+            echo "::warning::Release signing secrets not set; built release APK with a temporary CI-only keystore fallback."
           fi
 
-      - name: Build Release APK
+      - name: Build Debug APK (app-debug.apk)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Command failed (exit $?): $BASH_COMMAND"' ERR
+
+          ./gradlew :app:assembleDebug -PautoVersion=false --no-daemon --stacktrace
+
+      - name: Build Release APK (app-release.apk)
+        shell: bash
         env:
           KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
           SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Command failed (exit $?): $BASH_COMMAND"' ERR
+
           if [ "${{ steps.keystore.outputs.store_password_set }}" = "true" ]; then
             export STORE_PASSWORD="$SECRET_STORE_PASSWORD"
             export KEY_PASSWORD="$SECRET_KEY_PASSWORD"
@@ -125,64 +226,98 @@ jobs:
           fi
           ./gradlew :app:assembleRelease -PautoVersion=false --no-daemon --stacktrace
 
-      - name: Build Debug APK (app-debug.apk)
-        run: ./gradlew :app:assembleDebug -PautoVersion=false --no-daemon --stacktrace
-
-      - name: Verify Release APK & compute SHA-256
+      - name: Verify APKs & compute SHA-256 checksums
         id: verify_apk
+        shell: bash
         run: |
-          APK_PATH="app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "$APK_PATH" ]; then
-            echo "::error::Expected release APK was not found at $APK_PATH"
+          set -Eeuo pipefail
+          trap 'echo "::error::Command failed (exit $?): $BASH_COMMAND"' ERR
+
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$RELEASE_APK" ]; then
+            echo "::error::Expected release APK not found at $RELEASE_APK"
+            exit 1
+          fi
+          if [ ! -f "$DEBUG_APK" ]; then
+            echo "::error::Expected debug APK not found at $DEBUG_APK"
             exit 1
           fi
 
-          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)"
           AAPT2="$BUILD_TOOLS_DIR/aapt2"
           APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
 
-          BADGING=$("$AAPT2" dump badging "$APK_PATH")
-          PKG_NAME=$(echo "$BADGING" | sed -n "s/.*name='\([^']*\)'.*/\1/p" | head -n 1)
-          VER_CODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)
-          VER_NAME=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)
+          BADGING="$("$AAPT2" dump badging "$RELEASE_APK")"
+          PKG_NAME="$(echo "$BADGING" | awk -F"'" '/^package:/{print $2; exit}')"
+          VER_CODE="$(echo "$BADGING" | awk -F"'" '/^package:/{print $4; exit}')"
+          VER_NAME="$(echo "$BADGING" | awk -F"'" '/^package:/{print $6; exit}')"
 
           if [ "$PKG_NAME" != "com.aistudio.subhombazaar.mrbskx" ]; then
             echo "::error::Unexpected package name: $PKG_NAME"
             exit 1
           fi
 
-          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
-          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          "$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK"
 
-          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          SHA256_RELEASE="$(sha256sum "$RELEASE_APK" | awk '{print $1}')"
+          SHA256_DEBUG="$(sha256sum "$DEBUG_APK" | awk '{print $1}')"
+
+          {
+            echo "$SHA256_DEBUG  app-debug.apk"
+            echo "$SHA256_RELEASE  app-release.apk"
+          } > SHA256SUMS.txt
+
+          # Sync version.json sha256 to debug APK checksum
+          python3 - "$SHA256_DEBUG" "$VER_CODE" "$VER_NAME" <<'PY'
+          import json, sys
+          sha_debug, vcode, vname = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          with open("version.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          data["versionCode"] = vcode
+          data["versionName"] = vname
+          data["sha256"] = sha_debug
+          with open("version.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          PY
+
+          echo "release_apk=$RELEASE_APK" >> "$GITHUB_OUTPUT"
+          echo "debug_apk=$DEBUG_APK" >> "$GITHUB_OUTPUT"
           echo "package_name=$PKG_NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
           echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
-          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "sha256_release=$SHA256_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "sha256_debug=$SHA256_DEBUG" >> "$GITHUB_OUTPUT"
 
           {
-            echo "### ROCKY Shopping App — Release APK Build Summary"
-            echo "- **Artifact Name**: \`ROCKY-shopping-app-APK\` (30-day retention)"
-            echo "- **APK Path**: \`$APK_PATH\`"
+            echo "### ROCKY Shopping App — APK Build Summary"
             echo "- **Package**: \`$PKG_NAME\`"
             echo "- **Version**: \`$VER_NAME\` (versionCode \`$VER_CODE\`)"
             echo "- **Signing Mode**: \`${{ steps.keystore.outputs.signing_mode }}\`"
-            echo "- **SHA-256**: \`$SHA256\`"
+            echo "- **app-debug.apk SHA-256**: \`$SHA256_DEBUG\`"
+            echo "- **app-release.apk SHA-256**: \`$SHA256_RELEASE\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Release APK Artifact (ROCKY-shopping-app-APK)
         uses: actions/upload-artifact@v4
         with:
           name: ROCKY-shopping-app-APK
-          path: app/build/outputs/apk/release/app-release.apk
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            SHA256SUMS.txt
           retention-days: 30
           if-no-files-found: error
 
-      - name: Upload Debug APK Artifact (app-debug.apk)
+      - name: Upload Debug APK Artifact (ROCKY-shopping-app-debug-APK)
         uses: actions/upload-artifact@v4
         with:
           name: ROCKY-shopping-app-debug-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            SHA256SUMS.txt
           retention-days: 30
           if-no-files-found: error
 
@@ -197,12 +332,16 @@ jobs:
             Automated APK build from GitHub Actions.
             - Package: `${{ steps.verify_apk.outputs.package_name }}`
             - Version: `${{ steps.verify_apk.outputs.version_name }}` (`versionCode: ${{ steps.verify_apk.outputs.version_code }}`)
-            - Release APK SHA-256: `${{ steps.verify_apk.outputs.sha256 }}`
+            - Signing Mode: `${{ steps.keystore.outputs.signing_mode }}`
+            - `app-debug.apk` SHA-256: `${{ steps.verify_apk.outputs.sha256_debug }}`
+            - `app-release.apk` SHA-256: `${{ steps.verify_apk.outputs.sha256_release }}`
           files: |
-            app/build/outputs/apk/debug/app-debug.apk
-            ${{ steps.verify_apk.outputs.apk_path }}
+            ${{ steps.verify_apk.outputs.debug_apk }}
+            ${{ steps.verify_apk.outputs.release_apk }}
+            SHA256SUMS.txt
             version.json
 
       - name: Clean up temporary release keystore
         if: always()
+        shell: bash
         run: rm -f "${{ github.workspace }}/my-upload-key.jks"
