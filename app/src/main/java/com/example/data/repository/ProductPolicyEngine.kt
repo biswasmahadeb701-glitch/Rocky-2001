@@ -117,6 +117,8 @@ sealed interface RefundEligibilityResult {
  * Enforces refund eligibility on both UI display and ViewModel/Repository execution (Module 1).
  */
 object RefundEligibilityValidator {
+    const val REFUNDS_DISABLED_MESSAGE_BN = "বর্তমানে রিফান্ড বন্ধ আছে"
+
     private val TERMINAL_OR_INELIGIBLE_STATUSES = setOf(
         "return requested",
         "refunded",
@@ -130,7 +132,7 @@ object RefundEligibilityValidator {
         globalRefundFeatureEnabled: Boolean = true
     ): RefundEligibilityResult {
         if (!globalRefundFeatureEnabled) {
-            return RefundEligibilityResult.Blocked("Refunds are currently disabled by store configuration.")
+            return RefundEligibilityResult.Blocked(REFUNDS_DISABLED_MESSAGE_BN)
         }
         val normalizedStatus = order.orderStatus.trim().lowercase()
         if (normalizedStatus in TERMINAL_OR_INELIGIBLE_STATUSES) {
@@ -140,10 +142,10 @@ object RefundEligibilityValidator {
             return RefundEligibilityResult.Blocked("Refunds can only be requested after delivery.")
         }
         if (!order.refundEnabledSnapshot) {
-            return RefundEligibilityResult.Blocked("Non-Refundable: refunds were disabled when this order was placed.")
+            return RefundEligibilityResult.Blocked(REFUNDS_DISABLED_MESSAGE_BN)
         }
         if (linkedProducts.any { !it.refundEnabled }) {
-            return RefundEligibilityResult.Blocked("Non-Refundable: this product does not allow refunds.")
+            return RefundEligibilityResult.Blocked(REFUNDS_DISABLED_MESSAGE_BN)
         }
         return RefundEligibilityResult.Eligible
     }

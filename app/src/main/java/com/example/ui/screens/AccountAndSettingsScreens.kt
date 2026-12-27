@@ -83,6 +83,7 @@ fun AccountScreen(
     val canUseDirectPayout by viewModel.canUseDirectPayout.collectAsStateWithLifecycle()
     val inquiries by viewModel.inquiries.collectAsStateWithLifecycle()
     val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
+    val refundSettingUi by viewModel.refundSettingUiState.collectAsStateWithLifecycle()
     val lang = settings.languageCode
 
     var showLanguageSheet by remember { mutableStateOf(false) }
@@ -437,6 +438,53 @@ fun AccountScreen(
                     title = AppStrings.get(lang, "payments_refunds"),
                     onClick = { viewModel.emitToast("All verified UPI & refund records are up to date") }
                 )
+            }
+            item(key = "account_product_refund_toggle") {
+                val refundAccess = com.example.data.repository.ProductRbacPolicy.canMutateProductConfig(
+                    isLoggedIn = settings.isLoggedIn,
+                    userRole = settings.userRole,
+                    ownerAccessEnabled = settings.showWebsiteControlFlag
+                )
+                val canToggleRefund = refundAccess is com.example.data.repository.ProductAccessDecision.Allowed
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                        .testTag("account_product_refund_section"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ProductRefundToggleRow(
+                        refundEnabled = runtimeConfig.featureProductRefund,
+                        enabled = canToggleRefund && !refundSettingUi.isSaving,
+                        onToggle = { viewModel.setFeatureProductRefundEnabled(it) },
+                        testTag = "account_product_refund_switch"
+                    )
+                    if (!runtimeConfig.featureProductRefund) {
+                        Surface(
+                            color = Color(0xFFFEE2E2),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("account_refund_disabled_bn_banner")
+                        ) {
+                            Text(
+                                text = com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN,
+                                color = ErrorRed,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                    if (!canToggleRefund) {
+                        Text(
+                            text = "Managed by store Owner/Admin",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                }
             }
 
             // Section: My Activity
@@ -1388,6 +1436,15 @@ fun AccountSettingsScreen(
                             onToggle = { viewModel.setFeatureProductRefundEnabled(it) },
                             testTag = "settings_product_refund_switch"
                         )
+                        if (!runtimeConfig.featureProductRefund) {
+                            Text(
+                                text = com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN,
+                                color = ErrorRed,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.testTag("settings_refund_disabled_bn_text")
+                            )
+                        }
                         refundSettingUi.lastSuccessMessage?.let { msg ->
                             Surface(
                                 color = SuccessContainer,

@@ -348,3 +348,65 @@ AS $$
     LEFT JOIN public.public_website_status s ON s.singleton_id = anchor.id;
 $$;
 
+-- ============================================================================
+-- 8. Product Refund ON/OFF Management & Backend Enforcement
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.store_refund_settings (
+    singleton_id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (singleton_id = 1),
+    product_refund_enabled BOOLEAN NOT NULL DEFAULT true,
+    updated_by UUID REFERENCES auth.users(id),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.store_refund_settings ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "store_refund_settings_read_all" ON public.store_refund_settings
+    FOR SELECT USING (true);
+
+CREATE POLICY "store_refund_settings_admin_write" ON public.store_refund_settings
+    FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
+
+CREATE TABLE IF NOT EXISTS public.product_refund_settings (
+    product_id BIGINT PRIMARY KEY,
+    refund_enabled BOOLEAN NOT NULL DEFAULT true,
+    updated_by UUID REFERENCES auth.users(id),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.product_refund_settings ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "product_refund_settings_read_all" ON public.product_refund_settings
+    FOR SELECT USING (true);
+
+CREATE POLICY "product_refund_settings_admin_write" ON public.product_refund_settings
+    FOR ALL USING (public.is_admin()) WITH CHECK (public.is_admin());
+
+CREATE TABLE IF NOT EXISTS public.refund_requests (
+    id BIGSERIAL PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES auth.users(id),
+    order_number TEXT NOT NULL,
+    product_id BIGINT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'requested' CHECK (status IN ('requested', 'approved', 'rejected', 'refunded')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.refund_requests ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "refund_requests_read_own_or_admin" ON public.refund_requests
+    FOR SELECT USING (user_id = auth.uid() OR public.is_admin());
+
+-- Strict backend check: deny refund requests if global toggle OR product toggle is OFF.
+CREATE POLICY "refund_requests_insert_when_enabled" ON public.refund_requests
+    FOR INSERT WITH CHECK (
+        user_id = auth.uid() AND
+        status = 'requested' AND
+        COALESCE((SELECT product_refund_enabled FROM public.store_refund_settings WHERE singleton_id = 1), false) = true AND
+        COALESCE((SELECT refund_enabled FROM public.product_refund_settings WHERE product_id = refund_requests.product_id), true) = true
+    );
+
+CREATE POLICY "refund_requests_admin_manage" ON public.refund_requests
+    FOR UPDATE USING (public.is_admin()) WITH CHECK (public.is_admin());
+
+

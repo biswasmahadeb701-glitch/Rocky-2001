@@ -474,13 +474,13 @@ fun OrdersScreen(viewModel: MainViewModel) {
                                         shape = RoundedCornerShape(8.dp),
                                         modifier = Modifier.weight(1f).heightIn(min = 40.dp).testTag("order_non_refundable_${ord.id}")
                                     ) {
-                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
                                             Text(
-                                                "Non-Refundable",
+                                                text = com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN,
                                                 color = ErrorRed,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1
+                                                maxLines = 2
                                             )
                                         }
                                     }

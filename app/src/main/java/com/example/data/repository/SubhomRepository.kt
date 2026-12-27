@@ -836,7 +836,7 @@ class SubhomRepository(
     ): Result<OrderEntity> {
         if (!globalRefundFeatureEnabled) {
             return Result.failure(
-                IllegalStateException("Product Refund is currently OFF in Settings. Refund requests are disabled.")
+                IllegalStateException(RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN)
             )
         }
         if (settings != null) {

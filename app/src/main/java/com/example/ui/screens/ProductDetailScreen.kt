@@ -281,7 +281,7 @@ fun ProductDetailScreen(
                             text = if (currentProduct.refundEnabled && runtimeConfig.featureProductRefund) {
                                 "Refundable"
                             } else {
-                                "Non-Refundable"
+                                "Non-Refundable • ${com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN}"
                             },
                             color = if (currentProduct.refundEnabled && runtimeConfig.featureProductRefund) SuccessGreen else ErrorRed,
                             fontSize = 11.sp,

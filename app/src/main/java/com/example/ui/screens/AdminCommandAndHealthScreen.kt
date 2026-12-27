@@ -56,8 +56,10 @@ fun AdminCommandAndHealthScreen(
     val splitGstBills by viewModel.splitGstBills.collectAsStateWithLifecycle()
     val splitReportMonth by viewModel.selectedSplitReportMonth.collectAsStateWithLifecycle()
     val adminGstBundle by viewModel.adminMonthlyGstBundle.collectAsStateWithLifecycle()
+    val allProducts by viewModel.allProducts.collectAsStateWithLifecycle()
+    val refundSettingUi by viewModel.refundSettingUiState.collectAsStateWithLifecycle()
 
-    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 3)) }
+    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 4)) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -134,6 +136,13 @@ fun AdminCommandAndHealthScreen(
                         icon = { Icon(Icons.Outlined.ReceiptLong, contentDescription = null) },
                         modifier = Modifier.testTag("admin_gst_reports_tab_btn")
                     )
+                    Tab(
+                        selected = selectedTab == 4,
+                        onClick = { selectedTab = 4 },
+                        text = { Text("Refunds", maxLines = 1) },
+                        icon = { Icon(Icons.Outlined.AssignmentReturn, contentDescription = null) },
+                        modifier = Modifier.testTag("admin_refunds_tab_btn")
+                    )
                 }
 
                 when (selectedTab) {
@@ -167,7 +176,7 @@ fun AdminCommandAndHealthScreen(
                         checkpoints = checkpoints,
                         onRestoreCheckpoint = { controller.restoreCheckpoint(it) }
                     )
-                    else -> com.example.gstsplit.AdminGstReportsTab(
+                    3 -> com.example.gstsplit.AdminGstReportsTab(
                         config = splitConfig,
                         selectedMonth = splitReportMonth,
                         businessProfiles = splitBizProfiles,
@@ -180,6 +189,17 @@ fun AdminCommandAndHealthScreen(
                         onResetLegacyMode = { viewModel.resetSplitTaxToLegacyMode() },
                         onSelectMonth = { viewModel.setSplitReportMonth(it) },
                         onExportCsv = { viewModel.exportAdminMonthlyGstCsv() }
+                    )
+                    else -> AdminRefundManagementTab(
+                        globalRefundEnabled = runtimeConfig.featureProductRefund,
+                        isSavingGlobal = refundSettingUi.isSaving,
+                        statusMessage = refundSettingUi.lastSuccessMessage,
+                        errorMessage = refundSettingUi.lastErrorMessage,
+                        products = allProducts,
+                        onToggleGlobalRefund = { viewModel.setFeatureProductRefundEnabled(it) },
+                        onToggleProductRefund = { prod, enabled ->
+                            viewModel.setProductRefundEnabled(prod, enabled)
+                        }
                     )
                 }
             }
@@ -519,3 +539,143 @@ private fun AiChatUpdaterTab(
         }
     }
 }
+
+@Composable
+private fun AdminRefundManagementTab(
+    globalRefundEnabled: Boolean,
+    isSavingGlobal: Boolean,
+    statusMessage: String?,
+    errorMessage: String?,
+    products: List<com.example.data.local.ProductEntity>,
+    onToggleGlobalRefund: (Boolean) -> Unit,
+    onToggleProductRefund: (com.example.data.local.ProductEntity, Boolean) -> Unit
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("admin_refund_management_tab")
+    ) {
+        item(key = "admin_global_refund_card") {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SurfaceWhite),
+                border = BorderStroke(1.dp, CardBorder),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Global Product Refund Control",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MagentaPrimary
+                        )
+                        if (isSavingGlobal) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MagentaPrimary
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Master switch synchronized with the Account Page, Orders, Checkout, and Product pages. Turning this OFF immediately disables all customer refund requests.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    com.example.ui.components.ProductRefundToggleRow(
+                        refundEnabled = globalRefundEnabled,
+                        enabled = !isSavingGlobal,
+                        onToggle = onToggleGlobalRefund,
+                        testTag = "admin_global_refund_switch"
+                    )
+                    if (!globalRefundEnabled) {
+                        Surface(
+                            color = Color(0xFFFEE2E2),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN,
+                                color = ErrorRed,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                    statusMessage?.let { msg ->
+                        Text(msg, style = MaterialTheme.typography.labelSmall, color = SuccessGreen)
+                    }
+                    errorMessage?.let { err ->
+                        Text(err, style = MaterialTheme.typography.labelSmall, color = ErrorRed)
+                    }
+                }
+            }
+        }
+
+        item(key = "admin_per_product_refund_header") {
+            Text(
+                text = "Individual Product Refund Controls (${products.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        items(items = products, key = { it.id }) { prod ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SurfaceWhite),
+                border = BorderStroke(1.dp, CardBorder),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("admin_product_refund_card_${prod.id}")
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = prod.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "${prod.category} • ₹${prod.sellingPriceInr.toInt()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                    com.example.ui.components.ProductRefundToggleRow(
+                        refundEnabled = prod.refundEnabled,
+                        enabled = globalRefundEnabled,
+                        onToggle = { enabled -> onToggleProductRefund(prod, enabled) },
+                        testTag = "admin_product_refund_switch_${prod.id}"
+                    )
+                }
+            }
+        }
+    }
+}
+

@@ -151,6 +151,27 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Products catalog: readable by signed-in users/public, writable ONLY by admin/owner.
+    match /products/{productId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Customer refund requests — STRICT backend enforcement:
+    // Creation is permitted ONLY when BOTH global app_config/remote.feature_product_refund == true
+    // AND the referenced product's refund_enabled == true.
+    match /refund_requests/{requestId} {
+      allow read: if (isSignedIn() && resource.data.user_id == request.auth.uid) || isAdmin();
+      allow create: if isSignedIn() &&
+        request.resource.data.user_id == request.auth.uid &&
+        request.resource.data.status == 'requested' &&
+        exists(/databases/$(database)/documents/app_config/remote) &&
+        get(/databases/$(database)/documents/app_config/remote).data.feature_product_refund == true &&
+        exists(/databases/$(database)/documents/products/$(request.resource.data.product_id)) &&
+        get(/databases/$(database)/documents/products/$(request.resource.data.product_id)).data.refund_enabled == true;
+      allow update, delete: if isAdmin();
+    }
+
     // Fail-closed default deny for everything else.
     match /{document=**} {
       allow read, write: if false;

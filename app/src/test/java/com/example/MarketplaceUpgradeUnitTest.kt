@@ -72,21 +72,22 @@ class MarketplaceUpgradeUnitTest {
             RefundEligibilityValidator.canRequestRefund(eligibleOrder, listOf(refundableProduct), true)
                 is RefundEligibilityResult.Eligible
         )
-        assertTrue(
-            RefundEligibilityValidator.canRequestRefund(
-                sampleOrder(refundSnapshot = false),
-                listOf(refundableProduct),
-                true
-            ) is RefundEligibilityResult.Blocked
+        val blockedSnapshot = RefundEligibilityValidator.canRequestRefund(
+            sampleOrder(refundSnapshot = false),
+            listOf(refundableProduct),
+            true
         )
-        assertTrue(
-            RefundEligibilityValidator.canRequestRefund(eligibleOrder, listOf(nonRefundableProduct), true)
-                is RefundEligibilityResult.Blocked
-        )
-        assertTrue(
-            RefundEligibilityValidator.canRequestRefund(eligibleOrder, listOf(refundableProduct), false)
-                is RefundEligibilityResult.Blocked
-        )
+        assertTrue(blockedSnapshot is RefundEligibilityResult.Blocked)
+        assertEquals("বর্তমানে রিফান্ড বন্ধ আছে", (blockedSnapshot as RefundEligibilityResult.Blocked).reason)
+
+        val blockedProduct = RefundEligibilityValidator.canRequestRefund(eligibleOrder, listOf(nonRefundableProduct), true)
+        assertTrue(blockedProduct is RefundEligibilityResult.Blocked)
+        assertEquals("বর্তমানে রিফান্ড বন্ধ আছে", (blockedProduct as RefundEligibilityResult.Blocked).reason)
+
+        val blockedGlobal = RefundEligibilityValidator.canRequestRefund(eligibleOrder, listOf(refundableProduct), false)
+        assertTrue(blockedGlobal is RefundEligibilityResult.Blocked)
+        assertEquals("বর্তমানে রিফান্ড বন্ধ আছে", (blockedGlobal as RefundEligibilityResult.Blocked).reason)
+
         assertTrue(
             RefundEligibilityValidator.canRequestRefund(
                 sampleOrder(status = "Shipped"),
