@@ -120,7 +120,8 @@ service cloud.firestore {
         ]) &&
         request.resource.data.duration_days in [4, 6] &&
         request.resource.data.activated_by_owner_uid == request.auth.uid &&
-        request.resource.data.updated_at == request.time &&
+        request.resource.data.updated_at is timestamp &&
+        request.resource.data.updated_at <= request.time &&
         (
           request.resource.data.owner_verification_locked == false ||
           request.resource.data.owner_verification_expires_at > request.time
@@ -147,7 +148,8 @@ service cloud.firestore {
         request.resource.data.restricted is bool &&
         request.resource.data.label is string &&
         request.resource.data.label.size() <= 80 &&
-        request.resource.data.updated_at == request.time;
+        request.resource.data.updated_at is timestamp &&
+        request.resource.data.updated_at <= request.time;
       allow delete: if false;
     }
 

@@ -1,0 +1,65 @@
+{
+  "projectId": "gen-lang-client-0767629848",
+  "databaseId": "ai-studio-android-rockysho-2a03649d-a6c4-4029-a4da-e580005d5513",
+  "region": "asia-south1",
+  "auth": {
+    "provider": "google-credential-manager",
+    "allowAnonymous": false
+  },
+  "entities": {
+    "users": {
+      "path": "users/{uid}",
+      "description": "User role registry; clients default to role='user' and cannot escalate.",
+      "fields": ["role", "display_name", "email", "updated_at"]
+    },
+    "business_profiles": {
+      "path": "business_profiles/{uid}",
+      "description": "Per-user business GST profile strictly isolated by owner UID or admin.",
+      "fields": ["user_id", "gst_holder_name", "gst_number", "profile_type", "gst_status", "config_version", "updated_at"]
+    },
+    "student_profiles": {
+      "path": "student_profiles/{uid}",
+      "description": "Per-user student enrolment profile (never stored as GSTIN).",
+      "fields": ["user_id", "student_name", "enrolment_id", "profile_type", "config_version", "updated_at"]
+    },
+    "gst_bills": {
+      "path": "gst_bills/{billId}",
+      "description": "Admin-only GST invoices.",
+      "access": "admin-only"
+    },
+    "sales_records": {
+      "path": "sales_records/{recordId}",
+      "description": "Admin-only sales ledger.",
+      "access": "admin-only"
+    },
+    "payout_commission_logs": {
+      "path": "payout_commission_logs/{logId}",
+      "description": "Admin-only commission payout logs.",
+      "access": "admin-only"
+    },
+    "app_config": {
+      "path": "app_config/{configId}",
+      "description": "Remote feature config (readable by signed-in users, writable only by admin).",
+      "fields": ["feature_product_refund", "config_version", "updated_at"]
+    },
+    "emergency_lock_private": {
+      "path": "emergency_lock_private/{docId}",
+      "description": "Owner/admin-only emergency voice lock state.",
+      "access": "admin-only"
+    },
+    "public_website_status": {
+      "path": "public_website_status/{docId}",
+      "description": "Public read-only generic maintenance status.",
+      "fields": ["restricted", "expires_at", "label", "updated_at"]
+    },
+    "products": {
+      "path": "products/{productId}",
+      "description": "Product catalog (public read, admin write)."
+    },
+    "refund_requests": {
+      "path": "refund_requests/{requestId}",
+      "description": "Refund requests allowed only when BOTH app_config/remote.feature_product_refund and products/{productId}.refund_enabled are true.",
+      "fields": ["user_id", "product_id", "reason", "status", "updated_at"]
+    }
+  }
+}

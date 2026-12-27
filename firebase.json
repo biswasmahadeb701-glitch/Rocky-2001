@@ -1,0 +1,11 @@
+{
+  "firestore": {
+    "database": "ai-studio-android-rockysho-2a03649d-a6c4-4029-a4da-e580005d5513",
+    "rules": "firestore.rules"
+  },
+  "emulators": {
+    "firestore": {
+      "port": 8085
+    }
+  }
+}

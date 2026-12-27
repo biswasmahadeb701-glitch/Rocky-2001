@@ -6,4 +6,7 @@
     <string name="permission_location_rationale">Location access helps auto-fill your delivery or pickup address and find nearby delivery availability.</string>
     <string name="permission_notifications_rationale">Notification permission lets us send order updates, payment confirmations, and Live Sale alerts.</string>
     <string name="permission_mic_rationale">Microphone access lets you search products using your voice.</string>
+    <string name="firebase_cloud_sync_title">Cloud Sync (Firebase)</string>
+    <string name="firebase_cloud_sync_signed_out_desc">Sign in with your Google account to enable secure cloud sync with Firebase Firestore.</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
 </resources>

@@ -12,7 +12,7 @@ on:
       publish_release:
         description: "Publish APK to GitHub Release"
         required: false
-        default: false
+        default: true
         type: boolean
       release_tag:
         description: "Release tag name (e.g., v1.0.31)"
@@ -125,6 +125,9 @@ jobs:
           fi
           ./gradlew :app:assembleRelease -PautoVersion=false --no-daemon --stacktrace
 
+      - name: Build Debug APK (app-debug.apk)
+        run: ./gradlew :app:assembleDebug -PautoVersion=false --no-daemon --stacktrace
+
       - name: Verify Release APK & compute SHA-256
         id: verify_apk
         run: |
@@ -175,18 +178,28 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Publish GitHub Release (on version tag or manual trigger)
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+      - name: Upload Debug APK Artifact (app-debug.apk)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ROCKY-shopping-app-debug-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (automatic on push to main/master, tags, or manual trigger)
+        if: github.event_name == 'push' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', steps.verify_apk.outputs.version_name)) }}
           name: "ROCKY Shopping App ${{ steps.verify_apk.outputs.version_name }} (build ${{ steps.verify_apk.outputs.version_code }})"
+          make_latest: "true"
           body: |
-            Automated release APK build from GitHub Actions.
+            Automated APK build from GitHub Actions.
             - Package: `${{ steps.verify_apk.outputs.package_name }}`
             - Version: `${{ steps.verify_apk.outputs.version_name }}` (`versionCode: ${{ steps.verify_apk.outputs.version_code }}`)
-            - SHA-256: `${{ steps.verify_apk.outputs.sha256 }}`
+            - Release APK SHA-256: `${{ steps.verify_apk.outputs.sha256 }}`
           files: |
+            app/build/outputs/apk/debug/app-debug.apk
             ${{ steps.verify_apk.outputs.apk_path }}
             version.json
 

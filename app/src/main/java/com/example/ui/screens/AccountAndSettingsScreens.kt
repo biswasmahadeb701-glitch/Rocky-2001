@@ -50,6 +50,10 @@ import com.example.update.AppUpdateState
 import com.example.update.AppUpdateVerifier
 import com.example.update.ManualBuildStage
 import com.example.update.ManualBuildStatus
+import androidx.credentials.CredentialManager
+import com.example.firebase.FirebaseCloudSyncDialog
+import com.example.firebase.rememberFirebaseCurrentUser
+import com.example.firebase.signOutFromFirebase
 import com.example.util.DeviceActions
 import kotlinx.coroutines.launch
 
@@ -93,8 +97,12 @@ fun AccountScreen(
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
     var showGstInfoDialog by remember { mutableStateOf(false) }
+    var showCloudSyncDialog by remember { mutableStateOf(false) }
     var showAvatarRationale by remember { mutableStateOf(false) }
     var pendingCamUri by remember { mutableStateOf<Uri?>(null) }
+    val firebaseUser by rememberFirebaseCurrentUser()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val scope = rememberCoroutineScope()
     val gstinDisplay = GstRegistrationValidator.formatSummary(
         hasGst = supplier?.hasGst ?: true,
         gstin = supplier?.gstin.orEmpty(),
@@ -268,6 +276,13 @@ fun AccountScreen(
         }
     }
 
+    if (showCloudSyncDialog) {
+        FirebaseCloudSyncDialog(
+            onDismiss = { showCloudSyncDialog = false },
+            onMessage = { msg -> viewModel.emitToast(msg) }
+        )
+    }
+
     if (showLogoutDialog) {
         AlertDialog(
             onDismissRequest = { showLogoutDialog = false },
@@ -276,6 +291,7 @@ fun AccountScreen(
             confirmButton = {
                 Button(
                     onClick = {
+                        signOutFromFirebase(credentialManager, scope)
                         viewModel.setLoggedIn(false)
                         showLogoutDialog = false
                         viewModel.emitToast("Logged out")
@@ -640,6 +656,20 @@ fun AccountScreen(
                     subtitle = "Facebook, Instagram, WhatsApp, X, YouTube & Telegram",
                     onClick = onOpenSocialLinks,
                     testTag = "social_media_platforms_row"
+                )
+            }
+            item {
+                AccountMenuRow(
+                    icon = if (firebaseUser != null) Icons.Outlined.CloudDone else Icons.Outlined.CloudQueue,
+                    title = if (lang == "bn") "ক্লাউড সিঙ্ক (Firebase)" else "Cloud Sync (Firebase)",
+                    subtitle = if (firebaseUser != null) {
+                        "Connected • ${firebaseUser?.email ?: firebaseUser?.uid.orEmpty()}"
+                    } else {
+                        "Sign in with Google for Firestore cloud sync"
+                    },
+                    badge = if (firebaseUser != null) "Connected" else "Google",
+                    onClick = { showCloudSyncDialog = true },
+                    testTag = "firebase_cloud_sync_row"
                 )
             }
             if (showWebsiteControl) {
