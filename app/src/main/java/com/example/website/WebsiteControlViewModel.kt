@@ -964,6 +964,169 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
         viewModelScope.launch(Dispatchers.IO) { logAudit(severity, category, source, issue, action) }
     }
 
+    val builderState: StateFlow<com.example.builder.AutoBuilderState> =
+        com.example.builder.AutoBuilderHub.state
+
+    fun setAutoBuilderTriggerEnabled(enabled: Boolean) {
+        com.example.builder.AutoBuilderHub.setAutoTriggerOnUpdate(enabled)
+        emitToast(
+            if (enabled) "Auto-build on Update / Update Version enabled"
+            else "Auto-build paused (manual builder runs still available)"
+        )
+    }
+
+    fun runWebsiteBuilder(
+        heroTitle: String,
+        heroSubtitle: String,
+        heroBannerUrl: String,
+        pricingAnnouncement: String,
+        aboutText: String,
+        footerText: String,
+        triggerSource: String = "Manual"
+    ) {
+        val canBuild = _session.value.hasPermission(AdminPermission.EDIT_CONTENT_AND_BANNERS) ||
+            _session.value.hasPermission(AdminPermission.TRIGGER_DEPLOYMENT)
+        val s = settings.value
+        val versionCode = com.example.BuildConfig.VERSION_CODE
+        val versionName = com.example.BuildConfig.VERSION_NAME
+
+        val validating = com.example.builder.AutoBuilderStateMachine.startValidation(
+            current = com.example.builder.AutoBuilderHub.state.value.website,
+            triggerSource = triggerSource,
+            versionCode = versionCode,
+            versionName = versionName
+        )
+        if (validating == null) {
+            emitToast("Website Builder is already running. Duplicate build blocked.")
+            return
+        }
+        com.example.builder.AutoBuilderHub.updateWebsite { validating }
+
+        val check = com.example.builder.AutoBuilderValidator.validateWebsiteBuild(
+            heroTitle = heroTitle,
+            bannerUrl = heroBannerUrl,
+            apiBaseUrl = s.websiteApiBaseUrl,
+            githubOwner = s.githubRepoOwner,
+            githubRepo = s.githubRepoName,
+            hasPermission = canBuild,
+            versionCode = versionCode,
+            versionName = versionName
+        )
+        if (check is com.example.builder.AutoBuilderValidationResult.Invalid) {
+            val reason = check.reasons.joinToString(" ")
+            com.example.builder.AutoBuilderHub.updateWebsite {
+                com.example.builder.AutoBuilderStateMachine.markBlocked(it, reason)
+            }
+            emitToast("Website Builder blocked: $reason")
+            return
+        }
+
+        viewModelScope.launch {
+            _isSyncing.value = true
+            try {
+                // Save sanitized draft and create rollback snapshot before deploying
+                com.example.builder.AutoBuilderHub.updateWebsite {
+                    com.example.builder.AutoBuilderStateMachine.markBuilding(
+                        it,
+                        "Sanitizing content, creating backup snapshot & preparing v$versionName (#$versionCode)..."
+                    )
+                }
+                val cleanTitle = InputSanitizer.sanitizePlainText(heroTitle, 160)
+                val cleanSubtitle = InputSanitizer.sanitizePlainText(heroSubtitle, 320)
+                val cleanBanner = heroBannerUrl.trim()
+                val cleanPricing = InputSanitizer.sanitizePlainText(pricingAnnouncement, 240)
+                val cleanAbout = InputSanitizer.sanitizePlainText(aboutText, 1200)
+                val cleanFooter = InputSanitizer.sanitizePlainText(footerText, 240)
+
+                prefs.saveWebsiteContent(
+                    heroTitle = cleanTitle,
+                    heroSubtitle = cleanSubtitle,
+                    heroBannerUrl = cleanBanner,
+                    pricingAnnouncement = cleanPricing,
+                    aboutText = cleanAbout,
+                    footerText = cleanFooter
+                )
+                createBackupSnapshot("pre-builder-v$versionName-$versionCode")
+
+                // Deploy payload & trigger GitHub website deploy workflow when configured
+                com.example.builder.AutoBuilderHub.updateWebsite {
+                    com.example.builder.AutoBuilderStateMachine.markDeploying(
+                        it,
+                        "Syncing website bundle v$versionName (#$versionCode)..."
+                    )
+                }
+                val payload = buildString {
+                    append('{')
+                    append("\"versionCode\":$versionCode,")
+                    append("\"versionName\":\"${MiniJson.escape(versionName)}\",")
+                    append("\"triggerSource\":\"${MiniJson.escape(triggerSource)}\",")
+                    append("\"heroTitle\":\"${MiniJson.escape(cleanTitle)}\",")
+                    append("\"heroSubtitle\":\"${MiniJson.escape(cleanSubtitle)}\",")
+                    append("\"heroBannerUrl\":\"${MiniJson.escape(cleanBanner)}\",")
+                    append("\"pricingAnnouncement\":\"${MiniJson.escape(cleanPricing)}\",")
+                    append("\"aboutText\":\"${MiniJson.escape(cleanAbout)}\",")
+                    append("\"footerText\":\"${MiniJson.escape(cleanFooter)}\"")
+                    append('}')
+                }
+                val apiStatus = syncEndpointIfConfigured("/api/website/builder/deploy", payload)
+                val ghToken = SecureTokenStore.decrypt(s.encryptedGithubToken)
+                var dispatched = false
+                var deployNote = apiStatus
+                if (ghToken.isNotBlank() && _session.value.hasPermission(AdminPermission.TRIGGER_DEPLOYMENT)) {
+                    val res = WebsiteControlApiClient.dispatchGithubWorkflow(
+                        owner = s.githubRepoOwner,
+                        repo = s.githubRepoName,
+                        workflowFile = "deploy.yml",
+                        ref = "main",
+                        token = ghToken,
+                        inputsJson = "{\"track\":\"production\",\"release_status\":\"draft\"}"
+                    )
+                    dispatched = res.success
+                    deployNote = if (res.success) {
+                        "Website workflow dispatched (${res.statusCode}) & synced v$versionName (#$versionCode)"
+                    } else {
+                        "Saved & validated locally; remote dispatch error: ${res.message}"
+                    }
+                    wDao.insertDeployment(
+                        DeploymentRecordEntity(
+                            workflowFile = "deploy.yml",
+                            workflowTitle = "Website Builder ($triggerSource)",
+                            targetBranchOrTrack = "main",
+                            status = if (res.success) "DISPATCHED" else "FAILED",
+                            triggeredBy = _session.value.displayName.ifBlank { "Owner" },
+                            summary = deployNote
+                        )
+                    )
+                } else {
+                    deployNote = "Validated & synced v$versionName (#$versionCode) locally • $apiStatus"
+                }
+
+                com.example.builder.AutoBuilderHub.updateWebsite {
+                    com.example.builder.AutoBuilderStateMachine.markCompleted(
+                        current = it,
+                        summary = deployNote,
+                        versionCode = versionCode,
+                        versionName = versionName,
+                        remoteDispatched = dispatched
+                    )
+                }
+                logAudit("INFO", "DEPLOY", "WebsiteBuilder", "Built v$versionName (#$versionCode) via $triggerSource", deployNote)
+                emitToast("Website Builder completed for v$versionName (#$versionCode)")
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = e.message ?: "Unexpected website builder error"
+                com.example.builder.AutoBuilderHub.updateWebsite {
+                    com.example.builder.AutoBuilderStateMachine.markFailed(it, msg)
+                }
+                logAudit("CRITICAL", "DEPLOY", "WebsiteBuilder", "Failed via $triggerSource", msg)
+                emitToast("Website Builder failed — live site preserved: $msg")
+            } finally {
+                _isSyncing.value = false
+            }
+        }
+    }
+
     fun emitToast(message: String) {
         _toastEvents.tryEmit(message)
     }

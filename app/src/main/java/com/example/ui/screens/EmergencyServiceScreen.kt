@@ -45,6 +45,10 @@ fun EmergencyServiceScreen(
     onBack: () -> Unit,
     onOpenWebsiteControl: () -> Unit = {},
     onOpenCommerceControl: () -> Unit = {},
+    builderState: com.example.builder.AutoBuilderState = com.example.builder.AutoBuilderHub.state.value,
+    onToggleAutoBuilder: (Boolean) -> Unit = { com.example.builder.AutoBuilderHub.setAutoTriggerOnUpdate(it) },
+    onRunApplicationBuilder: () -> Unit = {},
+    onRunUpdateVersionSync: () -> Unit = {},
     emergencyVm: EmergencyServiceViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -639,6 +643,17 @@ fun EmergencyServiceScreen(
                                 }
                             }
                         }
+                    }
+
+                    // Application Builder inside verified Owner Control section (hidden from non-owners)
+                    item {
+                        com.example.ui.components.ApplicationBuilderCard(
+                            builderState = builderState,
+                            isLocked = isWebsiteControlLocked,
+                            onToggleAutoTrigger = onToggleAutoBuilder,
+                            onRunAppBuilder = onRunApplicationBuilder,
+                            onRunUpdateVersionSync = onRunUpdateVersionSync
+                        )
                     }
 
                     // Hidden Voice Recording & Emergency Voice Lock Dashboard (VISIBLE TO VERIFIED OWNER ONLY)

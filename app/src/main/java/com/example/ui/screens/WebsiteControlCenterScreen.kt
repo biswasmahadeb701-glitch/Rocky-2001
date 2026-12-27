@@ -38,7 +38,7 @@ fun WebsiteControlCenterScreen(
     val unreadAlerts by viewModel.unreadAlertCount.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 4)) }
+    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 5)) }
 
     BackHandler { onBack() }
 
@@ -120,7 +120,8 @@ fun WebsiteControlCenterScreen(
                         if (isBn) "কন্ট্রোল" else "Control",
                         if (unreadAlerts > 0) "Alerts ($unreadAlerts)" else (if (isBn) "ডোমেইন ও অ্যালার্ট" else "Domain & Alerts"),
                         if (isBn) "ডিপ্লয়" else "Deploy",
-                        if (isBn) "সিকিউরিটি" else "Security"
+                        if (isBn) "সিকিউরিটি" else "Security",
+                        if (isBn) "ওয়েবসাইট বিল্ডার" else "Website Builder"
                     )
                 }
 
@@ -144,7 +145,8 @@ fun WebsiteControlCenterScreen(
                                     1 -> Icons.Outlined.Tune
                                     2 -> Icons.Outlined.NotificationsActive
                                     3 -> Icons.Outlined.RocketLaunch
-                                    else -> Icons.Outlined.Security
+                                    4 -> Icons.Outlined.Security
+                                    else -> Icons.Outlined.Build
                                 }
                                 Icon(icon, contentDescription = null)
                             },
@@ -180,9 +182,15 @@ fun WebsiteControlCenterScreen(
                         viewModel = viewModel,
                         canTriggerDeploy = session.hasPermission(AdminPermission.TRIGGER_DEPLOYMENT)
                     )
-                    else -> WebsiteSecurityTab(
+                    4 -> WebsiteSecurityTab(
                         viewModel = viewModel,
                         canManageSecurity = session.hasPermission(AdminPermission.MANAGE_SECURITY_AND_RBAC)
+                    )
+                    else -> WebsiteBuilderTab(
+                        viewModel = viewModel,
+                        isBn = isBn,
+                        canBuildWebsite = session.hasPermission(AdminPermission.EDIT_CONTENT_AND_BANNERS) ||
+                            session.hasPermission(AdminPermission.TRIGGER_DEPLOYMENT)
                     )
                 }
             }

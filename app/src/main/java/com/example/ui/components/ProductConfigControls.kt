@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -21,7 +22,7 @@ import com.example.system.RemoteConfigSyncState
 import com.example.ui.theme.*
 
 /**
- * Reusable per-product "Product Refund: ON / OFF" switch (Module 1).
+ * Reusable "Product Refund: ON / OFF" card & toggle switch styled with the Pink theme.
  */
 @Composable
 fun ProductRefundToggleRow(
@@ -29,47 +30,120 @@ fun ProductRefundToggleRow(
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    testTag: String = "product_refund_switch"
+    isLoading: Boolean = false,
+    testTag: String = "product_refund_switch",
+    footer: (@Composable ColumnScope.() -> Unit)? = null
 ) {
+    val containerColor = if (refundEnabled) PinkToggleLightBg.copy(alpha = 0.72f) else PinkToggleSoftBg
+    val borderColor = if (refundEnabled) PinkToggleOnBorder else PinkToggleOffBorder
+    val borderWidth = if (refundEnabled) 1.5.dp else 1.dp
+    val titleColor = if (refundEnabled) PinkToggleOnDark else PinkToggleOffText
+    val statusBadgeBg = if (refundEnabled) PinkToggleOn else PinkToggleOffTrack
+    val statusBadgeFg = if (refundEnabled) SurfaceWhite else PinkToggleOffText
+
     Surface(
-        color = if (refundEnabled) SuccessContainer.copy(alpha = 0.55f) else Color(0xFFFEE2E2).copy(alpha = 0.65f),
-        border = BorderStroke(
-            1.dp,
-            if (refundEnabled) SuccessGreen.copy(alpha = 0.35f) else ErrorRed.copy(alpha = 0.35f)
-        ),
-        shape = RoundedCornerShape(10.dp),
+        color = containerColor,
+        border = BorderStroke(borderWidth, borderColor),
+        shape = RoundedCornerShape(12.dp),
         modifier = modifier.fillMaxWidth()
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Product Refund: ${if (refundEnabled) "ON" else "OFF"}",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = if (refundEnabled) SuccessGreen else ErrorRed
-                )
-                Text(
-                    text = if (refundEnabled) "Customers can request refunds after delivery"
-                    else "Non-Refundable — refund requests hidden & blocked",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Product Refund: ${if (refundEnabled) "ON" else "OFF"}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = titleColor
+                        )
+                        Surface(
+                            color = statusBadgeBg,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = if (refundEnabled) "ON" else "OFF",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = statusBadgeFg,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (refundEnabled) {
+                            "Customers can request refunds after delivery"
+                        } else {
+                            "Non-Refundable — refund requests hidden & blocked"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (refundEnabled) PinkToggleOnDark.copy(alpha = 0.85f) else TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = PinkToggleOn
+                        )
+                    }
+                    Switch(
+                        checked = refundEnabled,
+                        enabled = enabled,
+                        onCheckedChange = onToggle,
+                        thumbContent = if (refundEnabled) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    tint = PinkToggleOn,
+                                    modifier = Modifier.size(SwitchDefaults.IconSize)
+                                )
+                            }
+                        } else null,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = SurfaceWhite,
+                            checkedTrackColor = PinkToggleOn,
+                            checkedBorderColor = PinkToggleOnDark,
+                            checkedIconColor = PinkToggleOn,
+                            uncheckedThumbColor = PinkToggleOffThumb,
+                            uncheckedTrackColor = PinkToggleOffTrack,
+                            uncheckedBorderColor = PinkToggleOffBorder,
+                            disabledCheckedThumbColor = SurfaceWhite.copy(alpha = 0.9f),
+                            disabledCheckedTrackColor = PinkToggleOn.copy(alpha = 0.38f),
+                            disabledCheckedBorderColor = PinkToggleOn.copy(alpha = 0.38f),
+                            disabledCheckedIconColor = PinkToggleOn.copy(alpha = 0.6f),
+                            disabledUncheckedThumbColor = PinkDisabledThumb,
+                            disabledUncheckedTrackColor = PinkDisabledTrack,
+                            disabledUncheckedBorderColor = PinkDisabledBorder
+                        ),
+                        modifier = Modifier.testTag(testTag)
+                    )
+                }
             }
-            Spacer(Modifier.width(8.dp))
-            Switch(
-                checked = refundEnabled,
-                enabled = enabled,
-                onCheckedChange = onToggle,
-                modifier = Modifier.testTag(testTag)
-            )
+            footer?.invoke(this)
         }
     }
 }

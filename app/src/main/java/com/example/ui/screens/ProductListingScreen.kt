@@ -683,7 +683,7 @@ fun ProductListingScreen(
                         val resolvedSourceType = existingDraft?.sourceType
                             ?: if (resolvedMode == "my_product") "OWN_STOCK" else "DROPSHIP"
                         val resolvedIsActive = existingDraft?.isActive ?: (resolvedMode != "off")
-                        val resolvedRefundEnabled = existingDraft?.refundEnabled ?: runtimeConfig.featureProductRefund
+                        val resolvedRefundEnabled = (existingDraft?.refundEnabled ?: true) && runtimeConfig.featureProductRefund
 
                         viewModel.addOrUpdateProduct(
                             product = ProductEntity(
@@ -750,7 +750,7 @@ fun ProductListingScreen(
                                 val resolvedSourceType = existingDraft?.sourceType
                                     ?: if (resolvedMode == "my_product") "OWN_STOCK" else "DROPSHIP"
                                 val resolvedIsActive = existingDraft?.isActive ?: (resolvedMode != "off")
-                                val resolvedRefundEnabled = existingDraft?.refundEnabled ?: runtimeConfig.featureProductRefund
+                                val resolvedRefundEnabled = (existingDraft?.refundEnabled ?: true) && runtimeConfig.featureProductRefund
 
                                 viewModel.addOrUpdateProduct(
                                     product = ProductEntity(

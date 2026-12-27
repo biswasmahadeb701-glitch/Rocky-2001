@@ -560,7 +560,10 @@ private fun AdminRefundManagementTab(
         item(key = "admin_global_refund_card") {
             Card(
                 colors = CardDefaults.cardColors(containerColor = SurfaceWhite),
-                border = BorderStroke(1.dp, CardBorder),
+                border = BorderStroke(
+                    if (globalRefundEnabled) 1.5.dp else 1.dp,
+                    if (globalRefundEnabled) PinkToggleOnBorder else PinkToggleOffBorder
+                ),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -577,13 +580,13 @@ private fun AdminRefundManagementTab(
                             text = "Global Product Refund Control",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
-                            color = MagentaPrimary
+                            color = if (globalRefundEnabled) PinkToggleOnDark else PinkToggleOffText
                         )
                         if (isSavingGlobal) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp,
-                                color = MagentaPrimary
+                                color = PinkToggleOn
                             )
                         }
                     }
@@ -595,19 +598,20 @@ private fun AdminRefundManagementTab(
                     com.example.ui.components.ProductRefundToggleRow(
                         refundEnabled = globalRefundEnabled,
                         enabled = !isSavingGlobal,
+                        isLoading = isSavingGlobal,
                         onToggle = onToggleGlobalRefund,
                         testTag = "admin_global_refund_switch"
                     )
                     if (!globalRefundEnabled) {
                         Surface(
-                            color = Color(0xFFFEE2E2),
+                            color = PinkToggleLightBg,
                             shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.35f)),
+                            border = BorderStroke(1.dp, PinkToggleOffBorder),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
                                 text = com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN,
-                                color = ErrorRed,
+                                color = PinkToggleOnDark,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)

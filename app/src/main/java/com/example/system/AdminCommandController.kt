@@ -53,7 +53,8 @@ class AdminCommandController(
     private val prefs: AppPreferences,
     private val aiRepo: AdminAiRepository,
     private val onToast: (String) -> Unit,
-    private val onRunVerification: suspend (String) -> SystemVerificationReport
+    private val onRunVerification: suspend (String) -> SystemVerificationReport,
+    private val onAutoTriggerBuilders: ((triggerSource: String, summary: String, triggerWebsite: Boolean, triggerApp: Boolean) -> Unit)? = null
 ) {
     private val _adminUnlocked = MutableStateFlow(false)
     val adminUnlocked: StateFlow<Boolean> = _adminUnlocked.asStateFlow()
@@ -299,6 +300,13 @@ class AdminCommandController(
                 )
                 _uiState.value = AiCommandUiState.Idle
                 onToast("Live update v${saved.versionNumber} applied & verified")
+                if (com.example.builder.AutoBuilderHub.state.value.autoTriggerOnUpdate &&
+                    com.example.builder.AutoBuilderValidator.isUpdateOrVersionCommand(preview.userCommand)
+                ) {
+                    val triggerLabel = com.example.builder.AutoBuilderValidator.resolveTriggerLabel(preview.userCommand)
+                    val (wantWeb, wantApp) = com.example.builder.AutoBuilderValidator.resolveTargetsForCommand(preview.userCommand)
+                    onAutoTriggerBuilders?.invoke(triggerLabel, preview.plan.changeSummary, wantWeb, wantApp)
+                }
             } else {
                 // Automatic Rollback on verification failure!
                 prefs.setPaymentToggles(previousSettings.codEnabled, previousSettings.onlinePaymentEnabled)

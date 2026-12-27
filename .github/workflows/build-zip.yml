@@ -1,0 +1,189 @@
+name: Automatic Source ZIP Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-zip-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-source-zip:
+    name: Build & Upload Source ZIP Archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository safely (read-only credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare archive metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          UTC_DATE="$(date -u +%Y%m%d)"
+          APP_VER=""
+          if [ -f "version.properties" ]; then
+            APP_VER="$(sed -nE 's/^versionName=([0-9A-Za-z._-]+).*/\1/p' version.properties | head -n 1 || true)"
+          fi
+          if [ -n "$APP_VER" ]; then
+            ZIP_NAME="ROCKY-shopping-app-v${APP_VER}-${UTC_DATE}-${SHORT_SHA}.zip"
+          else
+            ZIP_NAME="ROCKY-shopping-app-${UTC_DATE}-${SHORT_SHA}.zip"
+          fi
+          OUT_DIR="${RUNNER_TEMP}/application-zip-build"
+          mkdir -p "$OUT_DIR"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=${OUT_DIR}/${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate and verify ZIP archive outside the source tree
+        id: build_zip
+        shell: bash
+        env:
+          ZIP_PATH: ${{ steps.meta.outputs.zip_path }}
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import fnmatch
+          import hashlib
+          import os
+          import sys
+          import zipfile
+
+          source_root = os.path.abspath(".")
+          zip_path = os.path.abspath(os.environ["ZIP_PATH"])
+
+          if zip_path.startswith(source_root + os.sep):
+              raise SystemExit("Safety check failed: output ZIP path must be outside the source tree.")
+
+          excluded_dirs = {
+              ".git",
+              ".gradle",
+              ".kotlin",
+              ".idea",
+              ".build-outputs",
+              ".cxx",
+              "build",
+              "node_modules",
+              "__pycache__",
+              "captures",
+              ".externalNativeBuild",
+          }
+
+          excluded_file_patterns = [
+              "*.iml",
+              "*.tmp",
+              "*.log",
+              "*.hprof",
+              "*.DS_Store",
+              "Thumbs.db",
+              "local.properties",
+              ".env",
+              ".env.local",
+              ".env.*.local",
+              "my-upload-key.jks",
+              "*.jks",
+              "*.p12",
+              "*.pem",
+              "*.zip",
+          ]
+
+          def should_exclude_file(filename: str) -> bool:
+              if filename == ".env.example":
+                  return False
+              return any(fnmatch.fnmatch(filename, pat) for pat in excluded_file_patterns)
+
+          file_count = 0
+          with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for root, dirs, files in os.walk(source_root):
+                  # Prune excluded directories in place without touching disk.
+                  dirs[:] = sorted(d for d in dirs if d not in excluded_dirs)
+                  for name in sorted(files):
+                      if should_exclude_file(name):
+                          continue
+                      abs_file = os.path.join(root, name)
+                      if not os.path.isfile(abs_file) or os.path.islink(abs_file):
+                          continue
+                      rel_path = os.path.relpath(abs_file, source_root).replace(os.sep, "/")
+                      zf.write(abs_file, arcname=rel_path)
+                      file_count += 1
+
+          if file_count == 0:
+              raise SystemExit("ZIP validation failed: no application files were added.")
+
+          if not os.path.isfile(zip_path) or os.path.getsize(zip_path) == 0:
+              raise SystemExit("ZIP validation failed: archive is missing or empty.")
+
+          # Integrity check every entry in the generated archive.
+          with zipfile.ZipFile(zip_path, mode="r") as zf:
+              corrupted_entry = zf.testzip()
+              if corrupted_entry is not None:
+                  raise SystemExit(f"ZIP integrity check failed on entry: {corrupted_entry}")
+
+          size_bytes = os.path.getsize(zip_path)
+          size_mb = size_bytes / (1024 * 1024)
+          sha256 = hashlib.sha256()
+          with open(zip_path, "rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  sha256.update(chunk)
+          digest = sha256.hexdigest()
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as out:
+                  out.write(f"file_count={file_count}\n")
+                  out.write(f"size_mb={size_mb:.2f}\n")
+                  out.write(f"sha256={digest}\n")
+
+          print(f"Created verified archive: {os.environ['ZIP_NAME']}")
+          print(f"Files archived: {file_count}")
+          print(f"Archive size: {size_mb:.2f} MB")
+          print(f"SHA-256: {digest}")
+          PY
+
+      - name: Write safe workflow summary
+        shell: bash
+        run: |
+          {
+            echo "### Automatic Source ZIP Build Summary"
+            echo "- **Artifact Name**: \`application-build\`"
+            echo "- **ZIP Filename**: \`${{ steps.meta.outputs.zip_name }}\`"
+            echo "- **Commit**: \`${{ steps.meta.outputs.short_sha }}\`"
+            echo "- **Files Archived**: \`${{ steps.build_zip.outputs.file_count }}\`"
+            echo "- **Archive Size**: \`${{ steps.build_zip.outputs.size_mb }} MB\`"
+            echo "- **SHA-256**: \`${{ steps.build_zip.outputs.sha256 }}\`"
+            echo "- **Retention**: 30 days"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ZIP archive as GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: application-build
+          path: ${{ steps.meta.outputs.zip_path }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Remove temporary archive directory
+        if: always()
+        shell: bash
+        run: |
+          OUT_DIR="${{ steps.meta.outputs.out_dir }}"
+          if [ -n "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
+            rm -rf "$OUT_DIR"
+          fi

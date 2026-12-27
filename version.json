@@ -1,9 +1,9 @@
 {
-  "versionCode": 33,
-  "versionName": "1.0.32",
+  "versionCode": 39,
+  "versionName": "1.0.38",
   "apkUrl": "https://github.com/biswasmahadeb701-glitch/ROCKY-shopping-app/releases/latest/download/app-debug.apk",
   "downloadUrl": "https://github.com/biswasmahadeb701-glitch/ROCKY-shopping-app/releases/latest/download/app-debug.apk",
-  "sha256": "",
+  "sha256": "dac2a5005d6cf94325f9aa0d9355827b3ef87b0a2e517ddde9a629ca64f0d73d",
   "releaseNotes": "Separate Business and Student profile saving, automatic tax and buyer classification, improved bill privacy, Admin GST monthly reports, and updated security rules.",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,

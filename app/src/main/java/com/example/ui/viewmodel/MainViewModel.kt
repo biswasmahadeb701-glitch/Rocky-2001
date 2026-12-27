@@ -218,6 +218,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _verificationReport = MutableStateFlow<SystemVerificationReport?>(null)
     val verificationReport: StateFlow<SystemVerificationReport?> = _verificationReport.asStateFlow()
 
+    val builderState: StateFlow<com.example.builder.AutoBuilderState> =
+        com.example.builder.AutoBuilderHub.state
+
     val adminController = AdminCommandController(
         app = application,
         scope = viewModelScope,
@@ -225,7 +228,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs = prefs,
         aiRepo = AdminAiRepository(),
         onToast = { emitToast(it) },
-        onRunVerification = { reason -> runFullVerificationAndSelfHeal(reason) }
+        onRunVerification = { reason -> runFullVerificationAndSelfHeal(reason) },
+        onAutoTriggerBuilders = { triggerSource, summary, triggerWebsite, triggerApp ->
+            if (triggerWebsite && triggerApp) {
+                executeUpdateVersionBuilders(triggerSource = triggerSource, summary = summary)
+            } else if (triggerWebsite) {
+                triggerWebsiteBuilderSync(triggerSource = triggerSource, summary = summary)
+            } else if (triggerApp) {
+                triggerApplicationBuilder(triggerSource = triggerSource, summary = summary)
+            }
+        }
     )
 
     private val safeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -1603,6 +1615,223 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         emitToast("Build cancelled. No update or download was started.")
     }
 
+    fun setAutoBuilderTriggerEnabled(enabled: Boolean) {
+        com.example.builder.AutoBuilderHub.setAutoTriggerOnUpdate(enabled)
+        emitToast(
+            if (enabled) "Auto-build on Update / Update Version enabled"
+            else "Auto-build paused (manual builder runs remain available)"
+        )
+    }
+
+    fun executeUpdateVersionBuilders(
+        triggerSource: String = "Update Version",
+        summary: String = "Synchronized website & application update"
+    ) {
+        triggerWebsiteBuilderSync(triggerSource = triggerSource, summary = summary)
+        triggerApplicationBuilder(triggerSource = triggerSource, summary = summary)
+    }
+
+    fun triggerWebsiteBuilderSync(
+        triggerSource: String = "Manual",
+        summary: String = "Website build & sync"
+    ) {
+        val currentSettings = settings.value
+        val hasAccess = currentSettings.isLoggedIn &&
+            (com.example.data.repository.ProductRbacPolicy.canMutateProductConfig(
+                isLoggedIn = currentSettings.isLoggedIn,
+                userRole = currentSettings.userRole,
+                ownerAccessEnabled = currentSettings.showWebsiteControlFlag
+            ) is com.example.data.repository.ProductAccessDecision.Allowed)
+        val versionCode = BuildConfig.VERSION_CODE
+        val versionName = BuildConfig.VERSION_NAME
+
+        val validating = com.example.builder.AutoBuilderStateMachine.startValidation(
+            current = com.example.builder.AutoBuilderHub.state.value.website,
+            triggerSource = triggerSource,
+            versionCode = versionCode,
+            versionName = versionName
+        ) ?: run {
+            emitToast("Website Builder is already running.")
+            return
+        }
+        com.example.builder.AutoBuilderHub.updateWebsite { validating }
+
+        val check = com.example.builder.AutoBuilderValidator.validateWebsiteBuild(
+            heroTitle = currentSettings.websiteHeroTitle,
+            bannerUrl = currentSettings.websiteHeroBannerUrl,
+            apiBaseUrl = currentSettings.websiteApiBaseUrl,
+            githubOwner = currentSettings.githubRepoOwner,
+            githubRepo = currentSettings.githubRepoName,
+            hasPermission = hasAccess,
+            versionCode = versionCode,
+            versionName = versionName
+        )
+        if (check is com.example.builder.AutoBuilderValidationResult.Invalid) {
+            val reason = check.reasons.joinToString(" ")
+            com.example.builder.AutoBuilderHub.updateWebsite {
+                com.example.builder.AutoBuilderStateMachine.markBlocked(it, reason)
+            }
+            emitToast("Website Builder blocked: $reason")
+            return
+        }
+
+        viewModelScope.launch(safeExceptionHandler) {
+            try {
+                com.example.builder.AutoBuilderHub.updateWebsite {
+                    com.example.builder.AutoBuilderStateMachine.markDeploying(
+                        it,
+                        "Auto-syncing website build for v$versionName (#$versionCode)..."
+                    )
+                }
+                val ghToken = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedGithubToken)
+                val dispatched: Boolean
+                val detail: String
+                if (ghToken.isNotBlank()) {
+                    val res = com.example.website.WebsiteControlApiClient.dispatchGithubWorkflow(
+                        owner = currentSettings.githubRepoOwner,
+                        repo = currentSettings.githubRepoName,
+                        workflowFile = "deploy.yml",
+                        ref = "main",
+                        token = ghToken,
+                        inputsJson = "{\"track\":\"production\",\"release_status\":\"draft\"}"
+                    )
+                    dispatched = res.success
+                    detail = if (res.success) {
+                        "Auto-dispatched website deploy.yml (HTTP ${res.statusCode}) for v$versionName (#$versionCode)."
+                    } else {
+                        "Website validated locally; remote deploy failed: ${res.message}"
+                    }
+                } else {
+                    dispatched = false
+                    detail = "Validated & queued v$versionName (#$versionCode) locally ($summary). Add GitHub token in Website Control → Security for cloud deploy."
+                }
+                com.example.builder.AutoBuilderHub.updateWebsite {
+                    com.example.builder.AutoBuilderStateMachine.markCompleted(
+                        current = it,
+                        summary = detail,
+                        versionCode = versionCode,
+                        versionName = versionName,
+                        remoteDispatched = dispatched
+                    )
+                }
+                emitToast("Website Builder synced (v$versionName)")
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = e.message ?: "Website builder error"
+                com.example.builder.AutoBuilderHub.updateWebsite {
+                    com.example.builder.AutoBuilderStateMachine.markFailed(it, msg)
+                }
+                emitToast("Website Builder failed — live site preserved: $msg")
+            }
+        }
+    }
+
+    fun triggerApplicationBuilder(
+        triggerSource: String = "Manual",
+        summary: String = "Application build & sync"
+    ) {
+        val currentSettings = settings.value
+        val hasAccess = currentSettings.isLoggedIn &&
+            (com.example.data.repository.ProductRbacPolicy.canMutateProductConfig(
+                isLoggedIn = currentSettings.isLoggedIn,
+                userRole = currentSettings.userRole,
+                ownerAccessEnabled = currentSettings.showWebsiteControlFlag
+            ) is com.example.data.repository.ProductAccessDecision.Allowed)
+        val versionCode = BuildConfig.VERSION_CODE
+        val versionName = BuildConfig.VERSION_NAME
+
+        val validating = com.example.builder.AutoBuilderStateMachine.startValidation(
+            current = com.example.builder.AutoBuilderHub.state.value.application,
+            triggerSource = triggerSource,
+            versionCode = versionCode,
+            versionName = versionName
+        ) ?: run {
+            emitToast("Application Builder is already running.")
+            return
+        }
+        com.example.builder.AutoBuilderHub.updateApplication { validating }
+
+        viewModelScope.launch(safeExceptionHandler) {
+            try {
+                // Automated health verification before building/applying update
+                val report = runFullVerificationAndSelfHeal("Application Builder ($triggerSource)")
+                val check = com.example.builder.AutoBuilderValidator.validateApplicationBuild(
+                    versionCode = versionCode,
+                    versionName = versionName,
+                    githubOwner = currentSettings.githubRepoOwner,
+                    githubRepo = currentSettings.githubRepoName,
+                    hasPermission = hasAccess,
+                    healthCheckPassed = report.allPassed
+                )
+                if (check is com.example.builder.AutoBuilderValidationResult.Invalid) {
+                    val reason = check.reasons.joinToString(" ")
+                    com.example.builder.AutoBuilderHub.updateApplication {
+                        com.example.builder.AutoBuilderStateMachine.markBlocked(it, reason)
+                    }
+                    emitToast("Application Builder blocked: $reason")
+                    return@launch
+                }
+
+                com.example.builder.AutoBuilderHub.updateApplication {
+                    com.example.builder.AutoBuilderStateMachine.markBuilding(
+                        it,
+                        "Verified ${report.checks.size}/${report.checks.size} checks; preparing v$versionName (#$versionCode)..."
+                    )
+                }
+
+                // Save safe checkpoint for instant rollback before applying release workflow
+                repo.saveConfigCheckpoint(
+                    summary = "App Builder v$versionName (#$versionCode) via $triggerSource",
+                    commandText = summary,
+                    configJson = currentSettings.runtimeConfigJson.ifBlank { RuntimeAppConfig().toJson() },
+                    verifiedPassed = true
+                )
+
+                val ghToken = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedGithubToken)
+                val dispatched: Boolean
+                val detail: String
+                if (ghToken.isNotBlank()) {
+                    val res = com.example.website.WebsiteControlApiClient.dispatchGithubWorkflow(
+                        owner = currentSettings.githubRepoOwner,
+                        repo = currentSettings.githubRepoName,
+                        workflowFile = "build-apk.yml",
+                        ref = "main",
+                        token = ghToken
+                    )
+                    dispatched = res.success
+                    detail = if (res.success) {
+                        "Verified & dispatched build-apk.yml (HTTP ${res.statusCode}) for v$versionName (#$versionCode)."
+                    } else {
+                        "Verified & checkpointed locally; GitHub build dispatch failed: ${res.message}"
+                    }
+                } else {
+                    dispatched = false
+                    detail = "Verified & checkpointed v$versionName (#$versionCode) locally. Add GitHub token in Website Control → Security for cloud APK rebuild."
+                }
+
+                com.example.builder.AutoBuilderHub.updateApplication {
+                    com.example.builder.AutoBuilderStateMachine.markCompleted(
+                        current = it,
+                        summary = detail,
+                        versionCode = versionCode,
+                        versionName = versionName,
+                        remoteDispatched = dispatched
+                    )
+                }
+                emitToast("Application Builder completed (v$versionName)")
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = e.message ?: "Application builder error"
+                com.example.builder.AutoBuilderHub.updateApplication {
+                    com.example.builder.AutoBuilderStateMachine.markFailed(it, msg)
+                }
+                emitToast("Application Builder failed — live app preserved: $msg")
+            }
+        }
+    }
+
     fun getAppSigningFingerprint(): String {
         val app = getApplication<Application>()
         return AppUpdateVerifier.getInstalledSigningCertDigests(app.packageManager, app.packageName)
@@ -2063,71 +2292,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             emitToast("Please sign in to change Product Refund settings.")
             return
         }
-        val access = com.example.data.repository.ProductRbacPolicy.canMutateProductConfig(
-            isLoggedIn = currentSettings.isLoggedIn,
-            userRole = currentSettings.userRole,
-            ownerAccessEnabled = currentSettings.showWebsiteControlFlag
-        )
-        if (access is com.example.data.repository.ProductAccessDecision.Denied) {
-            _refundSettingUiState.value = RefundSettingUiState(
-                isSaving = false,
-                lastErrorMessage = access.reason
-            )
-            emitToast(access.reason)
-            return
-        }
 
         viewModelScope.launch(safeExceptionHandler) {
-            _refundSettingUiState.value = RefundSettingUiState(isSaving = true)
             val previous = RuntimeAppConfig.fromJson(currentSettings.runtimeConfigJson)
+            val previousJson = previous.toJson()
+            val previousSyncState = _remoteConfigSyncState.value
+            val previousLabel = if (previous.featureProductRefund) "ON" else "OFF"
             val updatedDraft = previous.copy(featureProductRefund = enabled)
             val nextConfig = com.example.system.RemoteConfigSyncManager.buildAdminPublishedConfig(previous, updatedDraft)
             val json = nextConfig.toJson()
+            val statusLabel = if (enabled) "ON" else "OFF"
             val token = com.example.website.SecureTokenStore.decrypt(currentSettings.encryptedApiToken)
             val hasRemoteApi = currentSettings.websiteApiBaseUrl.isNotBlank() && token.isNotBlank()
 
-            if (hasRemoteApi) {
-                val res = com.example.website.WebsiteControlApiClient.pushJsonToAdminApi(
-                    baseUrl = currentSettings.websiteApiBaseUrl,
-                    endpointPath = "/api/config/remote",
-                    bearerToken = token,
-                    jsonBody = json,
-                    method = "PUT"
-                )
-                if (!res.success) {
-                    _refundSettingUiState.value = RefundSettingUiState(
-                        isSaving = false,
-                        lastErrorMessage = "Could not save to backend (${res.message}). Previous state retained."
-                    )
-                    emitToast("Product Refund update failed — previous state retained.")
-                    return@launch
-                }
-            }
-
-            // Persist locally only after backend confirmation (or immediately when operating in local-only mode)
+            // Optimistic UI update: apply immediately across Account Page, Settings, Admin Panel, Orders & Product Detail
+            _refundSettingUiState.value = RefundSettingUiState(isSaving = true)
             prefs.setRuntimeConfigJson(json)
-            repo.saveConfigCheckpoint(
-                summary = "Product Refund set to ${if (enabled) "ON" else "OFF"} (Settings)",
-                commandText = "feature_product_refund=$enabled at ${nextConfig.updatedAt}",
-                configJson = json,
-                verifiedPassed = true
-            )
-            _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.Synced(
-                version = nextConfig.configVersion,
-                updatedAt = nextConfig.updatedAt,
-                sourceLabel = if (hasRemoteApi) "Live CMS" else "Local Cache"
-            )
-            val statusLabel = if (enabled) "ON" else "OFF"
-            val msg = if (hasRemoteApi) {
-                "Product Refund saved as $statusLabel and confirmed by backend (v${nextConfig.configVersion})."
-            } else {
-                "Product Refund saved locally as $statusLabel (v${nextConfig.configVersion}). Connect HTTPS API to sync with server."
+
+            try {
+                if (hasRemoteApi) {
+                    val res = com.example.website.WebsiteControlApiClient.pushJsonToAdminApi(
+                        baseUrl = currentSettings.websiteApiBaseUrl,
+                        endpointPath = "/api/config/remote",
+                        bearerToken = token,
+                        jsonBody = json,
+                        method = "PUT"
+                    )
+                    if (!res.success) {
+                        // Rollback optimistic change on backend rejection/failure
+                        prefs.setRuntimeConfigJson(previousJson)
+                        _remoteConfigSyncState.value = previousSyncState
+                        _refundSettingUiState.value = RefundSettingUiState(
+                            isSaving = false,
+                            lastErrorMessage = "Could not save to backend (${res.message}). Reverted to $previousLabel."
+                        )
+                        emitToast("Product Refund update failed — reverted to $previousLabel.")
+                        return@launch
+                    }
+                }
+
+                repo.saveConfigCheckpoint(
+                    summary = "Product Refund set to $statusLabel (Settings)",
+                    commandText = "feature_product_refund=$enabled at ${nextConfig.updatedAt}",
+                    configJson = json,
+                    verifiedPassed = true
+                )
+                _remoteConfigSyncState.value = com.example.system.RemoteConfigSyncState.Synced(
+                    version = nextConfig.configVersion,
+                    updatedAt = nextConfig.updatedAt,
+                    sourceLabel = if (hasRemoteApi) "Live CMS" else "Local Cache"
+                )
+                val msg = if (hasRemoteApi) {
+                    "Product Refund saved as $statusLabel and synced with backend (v${nextConfig.configVersion})."
+                } else {
+                    "Product Refund saved locally as $statusLabel (v${nextConfig.configVersion}). Connect HTTPS API to sync with server."
+                }
+                _refundSettingUiState.value = RefundSettingUiState(
+                    isSaving = false,
+                    lastSuccessMessage = msg
+                )
+                val syncNote = if (hasRemoteApi) "Synced to server" else "Saved locally"
+                emitToast("Product Refund: $statusLabel • $syncNote")
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                // Rollback optimistic change on unexpected persistence/network exception
+                prefs.setRuntimeConfigJson(previousJson)
+                _remoteConfigSyncState.value = previousSyncState
+                _refundSettingUiState.value = RefundSettingUiState(
+                    isSaving = false,
+                    lastErrorMessage = "Update failed (${e.message ?: "unexpected error"}). Reverted to $previousLabel."
+                )
+                emitToast("Product Refund update failed — reverted to $previousLabel.")
             }
-            _refundSettingUiState.value = RefundSettingUiState(
-                isSaving = false,
-                lastSuccessMessage = msg
-            )
-            emitToast("Product Refund: $statusLabel")
         }
     }
 

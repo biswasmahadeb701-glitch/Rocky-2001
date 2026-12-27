@@ -80,4 +80,102 @@ class ManualUpdateAndRefundGuardTest {
         )
         assertTrue(diff.any { it.contains("Product Refund: OFF") })
     }
+
+    @Test
+    fun runtimeAppConfig_refundOnOffOnRoundTrip_doesNotAffectMyProductOrResell() {
+        val initial = RuntimeAppConfig(
+            configVersion = 5,
+            featureProductRefund = true,
+            featureMyProductMode = true,
+            featureResellMode = false
+        )
+        val turnedOff = RuntimeAppConfig.fromJson(
+            initial.copy(configVersion = 6, featureProductRefund = false).toJson()
+        )
+        assertFalse(turnedOff.featureProductRefund)
+        assertTrue(turnedOff.featureMyProductMode)
+        assertFalse(turnedOff.featureResellMode)
+
+        val turnedOnAgain = RuntimeAppConfig.fromJson(
+            turnedOff.copy(configVersion = 7, featureProductRefund = true).toJson()
+        )
+        assertTrue(turnedOnAgain.featureProductRefund)
+        assertTrue(turnedOnAgain.featureMyProductMode)
+        assertFalse(turnedOnAgain.featureResellMode)
+    }
+
+    @Test
+    fun refundEligibilityValidator_respectsGlobalOnOffSwitch() {
+        val order = com.example.data.local.OrderEntity(
+            id = 1L,
+            orderNumber = "ORD-REFUND-1",
+            itemsSummary = "1x Test Saree",
+            subtotalInr = 950.0,
+            gstAmountInr = 49.0,
+            totalAmountInr = 999.0,
+            paymentMethod = "COD",
+            paymentStatus = "VERIFIED_PAID",
+            orderStatus = "Delivered",
+            shippingAddress = "Kolkata",
+            gstInvoiceNumber = "GST-10002",
+            refundEnabledSnapshot = true
+        )
+        val product = com.example.data.local.ProductEntity(
+            id = 1L,
+            title = "Test Saree",
+            description = "Silk",
+            category = "Sarees",
+            supplierName = "Supplier",
+            basePriceInr = 1200.0,
+            discountPercent = 10,
+            sellingPriceInr = 999.0,
+            stockQty = 5,
+            refundEnabled = true
+        )
+
+        // ON -> Eligible
+        assertEquals(
+            com.example.data.repository.RefundEligibilityResult.Eligible,
+            com.example.data.repository.RefundEligibilityValidator.canRequestRefund(
+                order = order,
+                linkedProducts = listOf(product),
+                globalRefundFeatureEnabled = true
+            )
+        )
+        assertTrue(
+            com.example.data.repository.RefundEligibilityValidator.canShowReturnButton(
+                order = order,
+                allProducts = listOf(product),
+                globalRefundFeatureEnabled = true
+            )
+        )
+
+        // OFF -> Blocked with Bengali message
+        val blocked = com.example.data.repository.RefundEligibilityValidator.canRequestRefund(
+            order = order,
+            linkedProducts = listOf(product),
+            globalRefundFeatureEnabled = false
+        )
+        assertTrue(blocked is com.example.data.repository.RefundEligibilityResult.Blocked)
+        assertEquals(
+            com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN,
+            (blocked as com.example.data.repository.RefundEligibilityResult.Blocked).reason
+        )
+        assertFalse(
+            com.example.data.repository.RefundEligibilityValidator.canShowReturnButton(
+                order = order,
+                allProducts = listOf(product),
+                globalRefundFeatureEnabled = false
+            )
+        )
+
+        // ON again -> Eligible
+        assertTrue(
+            com.example.data.repository.RefundEligibilityValidator.canShowReturnButton(
+                order = order,
+                allProducts = listOf(product),
+                globalRefundFeatureEnabled = true
+            )
+        )
+    }
 }

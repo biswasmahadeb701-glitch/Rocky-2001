@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.AssignmentReturn
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.*
@@ -439,53 +440,6 @@ fun AccountScreen(
                     onClick = { viewModel.emitToast("All verified UPI & refund records are up to date") }
                 )
             }
-            item(key = "account_product_refund_toggle") {
-                val refundAccess = com.example.data.repository.ProductRbacPolicy.canMutateProductConfig(
-                    isLoggedIn = settings.isLoggedIn,
-                    userRole = settings.userRole,
-                    ownerAccessEnabled = settings.showWebsiteControlFlag
-                )
-                val canToggleRefund = refundAccess is com.example.data.repository.ProductAccessDecision.Allowed
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                        .testTag("account_product_refund_section"),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    ProductRefundToggleRow(
-                        refundEnabled = runtimeConfig.featureProductRefund,
-                        enabled = canToggleRefund && !refundSettingUi.isSaving,
-                        onToggle = { viewModel.setFeatureProductRefundEnabled(it) },
-                        testTag = "account_product_refund_switch"
-                    )
-                    if (!runtimeConfig.featureProductRefund) {
-                        Surface(
-                            color = Color(0xFFFEE2E2),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.35f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("account_refund_disabled_bn_banner")
-                        ) {
-                            Text(
-                                text = com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN,
-                                color = ErrorRed,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                            )
-                        }
-                    }
-                    if (!canToggleRefund) {
-                        Text(
-                            text = "Managed by store Owner/Admin",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary
-                        )
-                    }
-                }
-            }
 
             // Section: My Activity
             item { Spacer(modifier = Modifier.height(8.dp)) }
@@ -600,6 +554,23 @@ fun AccountScreen(
                     onCheckedChange = { viewModel.setFeatureResellMode(it) },
                     rowTestTag = "account_resell_product_toggle_row",
                     switchTestTag = "account_resell_product_switch"
+                )
+            }
+            item {
+                AccountToggleRow(
+                    icon = Icons.AutoMirrored.Outlined.AssignmentReturn,
+                    title = "Product Refund",
+                    subtitle = if (runtimeConfig.featureProductRefund) {
+                        "ON • Customers can request refunds after delivery"
+                    } else {
+                        "OFF • ${com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN}"
+                    },
+                    secondarySubtitle = "Managed by store Owner/Admin",
+                    checked = runtimeConfig.featureProductRefund,
+                    enabled = settings.isLoggedIn && !refundSettingUi.isSaving,
+                    onCheckedChange = { viewModel.setFeatureProductRefundEnabled(it) },
+                    rowTestTag = "account_product_refund_list_toggle_row",
+                    switchTestTag = "account_product_refund_list_switch"
                 )
             }
             item {
@@ -877,7 +848,8 @@ private fun AccountToggleRow(
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     rowTestTag: String,
-    switchTestTag: String
+    switchTestTag: String,
+    secondarySubtitle: String? = null
 ) {
     Surface(
         color = SurfaceWhite,
@@ -926,6 +898,13 @@ private fun AccountToggleRow(
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
+                    if (!secondarySubtitle.isNullOrBlank()) {
+                        Text(
+                            text = secondarySubtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary.copy(alpha = 0.78f)
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 Switch(
@@ -1384,9 +1363,18 @@ fun AccountSettingsScreen(
 
             // Product Refund ON/OFF (relocated from Product Listing Studio into Main Settings)
             item(key = "settings_product_refund_card") {
+                val refundAccess = com.example.data.repository.ProductRbacPolicy.canMutateProductConfig(
+                    isLoggedIn = settings.isLoggedIn,
+                    userRole = settings.userRole,
+                    ownerAccessEnabled = settings.showWebsiteControlFlag
+                )
+                val canToggleRefund = refundAccess is com.example.data.repository.ProductAccessDecision.Allowed
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SurfaceWhite),
-                    border = BorderStroke(1.dp, CardBorder),
+                    border = BorderStroke(
+                        if (runtimeConfig.featureProductRefund) 1.5.dp else 1.dp,
+                        if (runtimeConfig.featureProductRefund) PinkToggleOnBorder else PinkToggleOffBorder
+                    ),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1405,7 +1393,7 @@ fun AccountSettingsScreen(
                                 text = "Product Refund",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = MagentaPrimary
+                                color = if (runtimeConfig.featureProductRefund) PinkToggleOnDark else PinkToggleOffText
                             )
                             if (refundSettingUi.isSaving) {
                                 Row(
@@ -1415,12 +1403,12 @@ fun AccountSettingsScreen(
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(16.dp),
                                         strokeWidth = 2.dp,
-                                        color = MagentaPrimary
+                                        color = PinkToggleOn
                                     )
                                     Text(
                                         text = "Saving...",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MagentaPrimary
+                                        color = PinkToggleOnDark
                                     )
                                 }
                             }
@@ -1432,17 +1420,25 @@ fun AccountSettingsScreen(
                         )
                         ProductRefundToggleRow(
                             refundEnabled = runtimeConfig.featureProductRefund,
-                            enabled = settings.isLoggedIn && !refundSettingUi.isSaving,
+                            enabled = canToggleRefund && !refundSettingUi.isSaving,
+                            isLoading = refundSettingUi.isSaving,
                             onToggle = { viewModel.setFeatureProductRefundEnabled(it) },
                             testTag = "settings_product_refund_switch"
                         )
                         if (!runtimeConfig.featureProductRefund) {
                             Text(
                                 text = com.example.data.repository.RefundEligibilityValidator.REFUNDS_DISABLED_MESSAGE_BN,
-                                color = ErrorRed,
+                                color = PinkToggleOnDark,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.testTag("settings_refund_disabled_bn_text")
+                            )
+                        }
+                        if (!canToggleRefund) {
+                            Text(
+                                text = "Managed by store Owner/Admin",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
                             )
                         }
                         refundSettingUi.lastSuccessMessage?.let { msg ->

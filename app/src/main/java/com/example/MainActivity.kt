@@ -561,12 +561,17 @@ fun SubhomBazaarRoot(
                 }
 
                 AppRoute.EmergencyService -> {
+                    val liveBuilderState by vm.builderState.collectAsStateWithLifecycle()
                     EmergencyServiceScreen(
                         onBack = ::popRoute,
                         onOpenWebsiteControl = {
                             if (canAccessWebsiteControl) pushRoute(AppRoute.WebsiteControlCenter(0))
                         },
-                        onOpenCommerceControl = { pushRoute(AppRoute.CommerceControl) }
+                        onOpenCommerceControl = { pushRoute(AppRoute.CommerceControl) },
+                        builderState = liveBuilderState,
+                        onToggleAutoBuilder = { vm.setAutoBuilderTriggerEnabled(it) },
+                        onRunApplicationBuilder = { vm.triggerApplicationBuilder(triggerSource = "Owner Control") },
+                        onRunUpdateVersionSync = { vm.executeUpdateVersionBuilders(triggerSource = "Update Version") }
                     )
                 }
 
