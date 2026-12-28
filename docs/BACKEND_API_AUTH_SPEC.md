@@ -1,6 +1,6 @@
 # Backend API Security & Feature Flag Specification
 
-Hiding UI elements on Android is **not** a security boundary. The backend serving Subhom Bazaar **must** authenticate every request, enforce `role === "owner"` on every Website Control endpoint, and control the `show_website_control` feature flag remotely.
+Hiding UI elements on Android is **not** a security boundary. The backend serving SUBHOM ( M R B ) MARKET **must** authenticate every request, enforce `role === "owner"` on every Website Control endpoint, and control the `show_website_control` feature flag remotely.
 
 ## 1. Remote Feature Flag Endpoint
 

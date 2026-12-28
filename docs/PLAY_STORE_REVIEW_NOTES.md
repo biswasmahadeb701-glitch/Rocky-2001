@@ -1,4 +1,4 @@
-# Google Play Store Review & App Content Notes — Subhom Bazaar
+# Google Play Store Review & App Content Notes — SUBHOM ( M R B ) MARKET
 
 Use this guide when completing **App Content**, **App Access**, and **Store Listing** in Google Play Console. It documents the legitimate role-based owner/admin access mechanism transparently for Play Store reviewers.
 
@@ -16,7 +16,7 @@ Select **"All or some functionality is restricted"** and add a clear explanation
 ### Suggested Reviewer Instructions (copy-paste ready)
 
 > **Customer Experience (Default):**
-> Most features of Subhom Bazaar (browsing products, viewing details, placing orders, and opening WhatsApp support) are available directly to all users without requiring elevated privileges. Standard customer sign-up/sign-in accounts always receive the default `customer` role.
+> Most features of SUBHOM ( M R B ) MARKET (browsing products, viewing details, placing orders, and opening WhatsApp support) are available directly to all users without requiring elevated privileges. Standard customer sign-up/sign-in accounts always receive the default `customer` role.
 >
 > **Owner/Admin Management Module (Role-Gated & Feature-Flagged):**
 > The app contains an internal store-management console used exclusively by the business owner to manage website content, product listings, maintenance mode, and infrastructure expiry monitoring.

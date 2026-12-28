@@ -1,12 +1,12 @@
 {
-  "versionCode": 41,
-  "versionName": "1.0.40",
+  "versionCode": 43,
+  "versionName": "1.0.42",
   "apkUrl": "https://github.com/biswasmahadeb701-glitch/ROCKY-shopping-app/releases/latest/download/app-debug.apk",
   "downloadUrl": "https://github.com/biswasmahadeb701-glitch/ROCKY-shopping-app/releases/latest/download/app-debug.apk",
-  "sha256": "b609d912d1527c0d228602c6765780d85837961eb513ecea9d8bf975cd456d5e",
-  "releaseNotes": "Version 1.0.40 (Build 41): Updated GitHub Actions workflow to build both app-debug.apk and app-release.apk and automatically publish Releases on push to main/master, while preserving all app code, Firebase setup, and features.",
+  "sha256": "a0df4655f474e76a9f38adfa1efff12fd606568945369994e6e2a63e67e548b6",
+  "releaseNotes": "Version 1.0.42 (Build 43): Updated app brand name to SUBHOM ( M R B ) MARKET across UI, metadata, docs, and notifications; adjusted responsive brand title wrapping; hid Cloud V1 badge and Settings gear icons visually while preserving all underlying files, routes, and features.",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
-  "releaseDate": "2026-12-27",
+  "releaseDate": "2026-12-28",
   "releaseChannel": "stable"
 }

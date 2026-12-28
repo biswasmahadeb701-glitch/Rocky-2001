@@ -74,7 +74,7 @@ The Android client uses zero hardcoded owner emails, passwords, reference photos
 Request:
 ```json
 {
-  "businessName": "Subhom Bazaar",
+  "businessName": "SUBHOM ( M R B ) MARKET",
   "email": "user@example.com",
   "password": "********",
   "deviceId": "..."
@@ -85,7 +85,7 @@ Response (Public User):
 {
   "role": "public",
   "userId": "pub_...",
-  "businessName": "Subhom Bazaar",
+  "businessName": "SUBHOM ( M R B ) MARKET",
   "email": "user@example.com",
   "accessToken": "<short-lived-public-token>",
   "expiresAtEpochMs": 1790000000000
@@ -95,7 +95,7 @@ Response (Owner — NO `ownerAccessToken` returned yet):
 ```json
 {
   "role": "owner",
-  "businessName": "Subhom Bazaar",
+  "businessName": "SUBHOM ( M R B ) MARKET",
   "email": "owner@example.com",
   "emailMatched": true,
   "passwordMatched": true,
