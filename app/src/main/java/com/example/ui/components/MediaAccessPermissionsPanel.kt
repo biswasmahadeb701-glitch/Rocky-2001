@@ -288,7 +288,6 @@ fun MediaAccessPermissionsCard(
     deniedGuideMessage?.let { msg ->
         AlertDialog(
             onDismissRequest = { deniedGuideMessage = null },
-            icon = { Icon(Icons.Outlined.Settings, contentDescription = null, tint = MagentaPrimary) },
             title = { Text("Permission Required") },
             text = { Text(msg, style = MaterialTheme.typography.bodySmall) },
             confirmButton = {
@@ -588,8 +587,6 @@ private fun MediaAccessOptionRow(
                             .heightIn(min = 48.dp)
                             .then(if (openSettingsTag != null) Modifier.testTag(openSettingsTag) else Modifier)
                     ) {
-                        Icon(Icons.Outlined.Settings, contentDescription = "Open Settings", tint = ErrorRed, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
                         Text("Open Settings", color = ErrorRed, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                     }
                 }

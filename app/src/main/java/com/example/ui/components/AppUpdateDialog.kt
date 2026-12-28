@@ -62,7 +62,7 @@ fun UpdateAvailableBanner(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    remote.releaseNotes.ifBlank { "Tap to update Subhom Bazaar." },
+                    remote.releaseNotes.ifBlank { "Tap to update SUBHOM ( M R B ) MARKET." },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                     maxLines = 1
@@ -242,7 +242,7 @@ fun AppUpdateDialogHost(
                 title = { Text("Allow App Installations") },
                 text = {
                     Text(
-                        "Android requires permission to install verified updates from Subhom Bazaar. Tap 'Open Settings', enable 'Allow from this source', then return and tap 'Install APK'.",
+                        "Android requires permission to install verified updates from SUBHOM ( M R B ) MARKET. Tap 'Open Settings', enable 'Allow from this source', then return and tap 'Install APK'.",
                         style = MaterialTheme.typography.bodySmall
                     )
                 },

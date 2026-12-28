@@ -335,7 +335,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val currentSettings = prefs.settingsFlow.first()
             if (repo.getActiveCheckpoint() == null) {
                 repo.saveConfigCheckpoint(
-                    summary = "Baseline Subhom Bazaar Design",
+                    summary = "Baseline SUBHOM ( M R B ) MARKET Design",
                     commandText = "Initial factory setup",
                     configJson = currentSettings.runtimeConfigJson.ifBlank { RuntimeAppConfig().toJson() },
                     verifiedPassed = true
@@ -1220,7 +1220,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 email = email.trim(),
                 address = address.trim()
             )
-            emitToast("Account created! Welcome to Subhom Bazaar, ${name.trim()}")
+            emitToast("Account created! Welcome to SUBHOM ( M R B ) MARKET, ${name.trim()}")
         }
     }
 

@@ -238,7 +238,7 @@ class AdminAiRepository {
     private val commandSystemInstruction = content {
         text(
             """
-            You are the AI Application Update & Reliability Architect for Subhom Bazaar (an Android Jetpack Compose e-commerce & reselling app).
+            You are the AI Application Update & Reliability Architect for SUBHOM ( M R B ) MARKET (an Android Jetpack Compose e-commerce & reselling app).
             Your job is to translate the authenticated Admin's natural-language instructions into safe, structured runtime updates OR honestly flag when a request requires a compiled APK update.
             Capabilities supported LIVE at runtime without recompiling:
             - Background/theme changes: "DARK", "BLACK_AMOLED" (pure #000000 background), "DEFAULT" (brand soft light theme), or "CUSTOM" (#RRGGBB colors for background, surface, primary).
@@ -367,7 +367,7 @@ class AdminAiRepository {
 
     suspend fun diagnoseSystemLog(log: SystemHealthLogEntity): AiErrorDiagnosis {
         val prompt = """
-            Diagnose this Subhom Bazaar runtime event:
+            Diagnose this SUBHOM ( M R B ) MARKET runtime event:
             Severity: ${log.severity}
             Category: ${log.category}
             Source: ${log.source}

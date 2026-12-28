@@ -152,7 +152,7 @@ fun HomeScreen(
         AlertDialog(
             onDismissRequest = { showMicRationale = false },
             title = { Text("Voice Search Permission") },
-            text = { Text("Subhom Bazaar uses the microphone only when you tap voice search to find products hands-free.") },
+            text = { Text("SUBHOM ( M R B ) MARKET uses the microphone only when you tap voice search to find products hands-free.") },
             confirmButton = {
                 Button(onClick = {
                     showMicRationale = false
@@ -247,20 +247,28 @@ fun HomeScreen(
                         }
                     }
 
-                    RemoteConfigSyncBadge(
-                        syncState = remoteConfigSyncState,
-                        onManualSync = { viewModel.syncRemoteConfig(manual = true) }
-                    )
+                    // Visibility-only flags: keep underlying components, sync logic, and settings route intact.
+                    val showCloudSyncBadge = false
+                    val showSettingsIcon = false
 
-                    IconButton(
-                        onClick = onOpenSettings,
-                        modifier = Modifier.testTag("home_settings_gear_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = "My Application Settings",
-                            tint = MaterialTheme.colorScheme.onSurface
+                    if (showCloudSyncBadge) {
+                        RemoteConfigSyncBadge(
+                            syncState = remoteConfigSyncState,
+                            onManualSync = { viewModel.syncRemoteConfig(manual = true) }
                         )
+                    }
+
+                    if (showSettingsIcon) {
+                        IconButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier.testTag("home_settings_gear_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = "My Application Settings",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
 

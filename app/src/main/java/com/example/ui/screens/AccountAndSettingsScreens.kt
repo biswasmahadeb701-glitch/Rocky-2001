@@ -331,11 +331,15 @@ fun AccountScreen(
                     IconButton(onClick = onOpenCart) {
                         Icon(Icons.Outlined.ShoppingCart, contentDescription = "Cart")
                     }
-                    IconButton(
-                        onClick = onOpenAccountSettings,
-                        modifier = Modifier.testTag("account_settings_gear_button")
-                    ) {
-                        Icon(Icons.Outlined.Settings, contentDescription = "My Application Settings")
+                    // Visibility-only flag: keep underlying Account Settings screen and route intact.
+                    val showAccountSettingsIcon = false
+                    if (showAccountSettingsIcon) {
+                        IconButton(
+                            onClick = onOpenAccountSettings,
+                            modifier = Modifier.testTag("account_settings_gear_button")
+                        ) {
+                            Icon(Icons.Outlined.Settings, contentDescription = "My Application Settings")
+                        }
                     }
                 }
             )
@@ -2185,7 +2189,7 @@ fun AccountSettingsScreen(
                         OutlinedButton(
                             onClick = {
                                 val csv = viewModel.exportFinancialLedgerCsv()
-                                DeviceActions.shareText(context, "Subhom Bazaar Ledger CSV", csv)
+                                DeviceActions.shareText(context, "SUBHOM ( M R B ) MARKET Ledger CSV", csv)
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {

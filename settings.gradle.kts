@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Subhom Bazaar"
+rootProject.name = "SUBHOM ( M R B ) MARKET"
 
 include(":app")

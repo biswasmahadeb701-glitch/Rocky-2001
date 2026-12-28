@@ -100,7 +100,7 @@ object DeviceActions {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "Subhom Bazaar Live Alerts",
+                    "SUBHOM ( M R B ) MARKET Live Alerts",
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
                     description = "Live Sale, order updates, and verified payment notifications"
