@@ -9,4 +9,6 @@
     <string name="firebase_cloud_sync_title">Cloud Sync (Firebase)</string>
     <string name="firebase_cloud_sync_signed_out_desc">Sign in with your Google account to enable secure cloud sync with Firebase Firestore.</string>
     <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="data_protection_title">Backup, Restore &amp; Security</string>
+    <string name="data_protection_subtitle">Auto backup, safe merge, version history, one-click restore &amp; access consent</string>
 </resources>

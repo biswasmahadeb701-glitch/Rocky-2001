@@ -225,4 +225,171 @@ class FirestoreCloudRepository(private val db: FirebaseFirestore) {
             Result.failure(e)
         }
     }
+
+    /**
+     * Streams remote sessions targeting the currently signed-in user so they can
+     * visibly monitor active/pending sessions and revoke them immediately.
+     */
+    fun observeMyRemoteSessions(): Flow<List<FirestoreRemoteSession>> = flow {
+        val uid = auth.currentUser?.uid
+        if (uid.isNullOrBlank()) {
+            emit(emptyList())
+            return@flow
+        }
+        val query = db.collection("remote_sessions")
+            .whereEqualTo("user_id", uid)
+        emitAll(
+            query.snapshots()
+                .map { snap ->
+                    snap.documents.mapNotNull { doc ->
+                        doc.toObject(
+                            FirestoreRemoteSession::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        )
+                    }.sortedByDescending { it.updatedAt?.seconds ?: 0L }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val toLog = firestoreError ?: (error as? Exception)
+                    if (toLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(toLog, OperationType.LIST, "remote_sessions")
+                    }
+                    emit(emptyList())
+                }
+        )
+    }
+
+    /**
+     * Explicit user consent action: transitions `pending_consent` -> `active` for own session only.
+     * Backend rules strictly reject controllers or other users attempting this update.
+     */
+    suspend fun grantRemoteSessionConsent(sessionId: String): Result<Unit> {
+        val docPath = "remote_sessions/$sessionId"
+        return try {
+            val uid = requireUserId()
+            require(sessionId.isNotBlank()) { "Session ID is required." }
+            db.document(docPath).update(
+                mapOf(
+                    "consent_granted" to true,
+                    "status" to "active",
+                    "updated_at" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordSecurityAuditLog(
+                targetUid = uid,
+                action = "remote_session_consent",
+                outcome = "consent_granted",
+                details = "User explicitly approved remote session $sessionId."
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Immediate one-tap termination by the account/device owner.
+     */
+    suspend fun revokeRemoteSession(sessionId: String): Result<Unit> {
+        val docPath = "remote_sessions/$sessionId"
+        return try {
+            val uid = requireUserId()
+            require(sessionId.isNotBlank()) { "Session ID is required." }
+            db.document(docPath).update(
+                mapOf(
+                    "consent_granted" to false,
+                    "status" to "revoked",
+                    "updated_at" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            recordSecurityAuditLog(
+                targetUid = uid,
+                action = "remote_session_revoked",
+                outcome = "revoked",
+                details = "User immediately terminated remote session $sessionId."
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Appends an immutable security audit log entry (update/delete forbidden by rules).
+     */
+    suspend fun recordSecurityAuditLog(
+        targetUid: String,
+        action: String,
+        outcome: String,
+        details: String
+    ): Result<String> {
+        var docPath = "security_audit_logs"
+        return try {
+            val actorUid = requireUserId()
+            val allowedOutcomes = setOf("allowed", "denied", "consent_granted", "revoked", "ended", "error")
+            val safeOutcome = outcome.trim().lowercase().takeIf { it in allowedOutcomes } ?: "allowed"
+            val docRef = db.collection("security_audit_logs").document()
+            docPath = docRef.path
+            val payload = mapOf(
+                "actor_uid" to actorUid,
+                "target_uid" to targetUid.trim().take(128).ifEmpty { actorUid },
+                "action" to action.trim().take(80),
+                "outcome" to safeOutcome,
+                "details" to details.trim().take(300),
+                "created_at" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            Result.success(docRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Streams immutable security audit logs targeting the signed-in user.
+     */
+    fun observeMySecurityAuditLogs(): Flow<List<FirestoreSecurityAuditLog>> = flow {
+        val uid = auth.currentUser?.uid
+        if (uid.isNullOrBlank()) {
+            emit(emptyList())
+            return@flow
+        }
+        val query = db.collection("security_audit_logs")
+            .whereEqualTo("target_uid", uid)
+        emitAll(
+            query.snapshots()
+                .map { snap ->
+                    snap.documents.mapNotNull { doc ->
+                        doc.toObject(
+                            FirestoreSecurityAuditLog::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        )
+                    }.sortedByDescending { it.createdAt?.seconds ?: 0L }.take(50)
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val toLog = firestoreError ?: (error as? Exception)
+                    if (toLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(toLog, OperationType.LIST, "security_audit_logs")
+                    }
+                    emit(emptyList())
+                }
+        )
+    }
 }
+

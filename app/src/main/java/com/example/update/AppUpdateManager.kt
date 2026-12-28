@@ -11,6 +11,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import com.example.website.InputSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -40,11 +41,14 @@ object AppUpdateVerifier {
 
         val apkUrl = obj.optString("apkUrl", "").trim()
             .ifEmpty { obj.optString("downloadUrl", "").trim() }
-        require(apkUrl.startsWith("https://")) {
-            "APK download URL must use HTTPS: $apkUrl"
+        val validatedApkUrl = InputSanitizer.validateSafeHttpsUrl(apkUrl).getOrElse { err ->
+            throw IllegalArgumentException("Unsafe APK download URL: ${err.message}")
         }
 
         val sha256 = obj.optString("sha256", "").trim().lowercase()
+        if (sha256.isNotEmpty() && !sha256.startsWith("actual_") && !Regex("^[a-f0-9]{64}$").matches(sha256)) {
+            throw IllegalArgumentException("Invalid SHA-256 digest format in version.json")
+        }
         val releaseNotes = obj.optString("releaseNotes", "Performance improvements and bug fixes.").trim()
         val minSupported = obj.optInt("minSupportedVersionCode", 1).coerceAtLeast(1)
         val forceUpdate = obj.optBoolean("forceUpdate", false)
@@ -54,7 +58,7 @@ object AppUpdateVerifier {
         return RemoteVersionInfo(
             versionCode = versionCode,
             versionName = versionName,
-            apkUrl = apkUrl,
+            apkUrl = validatedApkUrl,
             sha256 = sha256,
             releaseNotes = releaseNotes,
             minSupportedVersionCode = minSupported,
@@ -210,9 +214,8 @@ class AppUpdateManager(private val context: Context) {
     }
 
     suspend fun fetchRemoteVersion(urlString: String): RemoteVersionInfo = withContext(Dispatchers.IO) {
-        val cleanUrl = urlString.trim()
-        require(cleanUrl.startsWith("https://")) {
-            "Update feed URL must start with https://"
+        val cleanUrl = InputSanitizer.validateSafeHttpsUrl(urlString.trim()).getOrElse { err ->
+            throw IllegalArgumentException("Invalid update feed URL: ${err.message}")
         }
         val responseBody = openConnectionFollowingRedirects(cleanUrl, existingBytes = 0L) { conn ->
             val code = conn.responseCode
@@ -375,10 +378,10 @@ class AppUpdateManager(private val context: Context) {
             ) {
                 val nextLoc = conn.getHeaderField("Location")
                 conn.disconnect()
-                if (nextLoc.isNullOrBlank() || !nextLoc.startsWith("https://")) {
-                    throw IllegalStateException("Blocked insecure or invalid redirect: $nextLoc")
+                val safeNext = InputSanitizer.validateSafeHttpsUrl(nextLoc.orEmpty()).getOrElse { err ->
+                    throw IllegalStateException("Blocked insecure or invalid redirect: ${err.message}")
                 }
-                currentUrl = nextLoc
+                currentUrl = safeNext
                 redirects++
             } else {
                 try {

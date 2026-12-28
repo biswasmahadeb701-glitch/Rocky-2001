@@ -10,14 +10,29 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Strict admin check: requires server-issued custom claim role == 'admin'
-    // or immutable server-managed users/{uid}.role == 'admin'.
-    function isAdmin() {
-      return isSignedIn() && (
-        request.auth.token.role == 'admin' ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+    // Immediate revocation guard: rejects disabled users or tokens issued before
+    // server-managed users/{uid}.session_revoked_at.
+    function notRevoked(uid) {
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      return !exists(userPath) || (
+        get(userPath).data.get('disabled', false) != true &&
+        (
+          !(get(userPath).data.get('session_revoked_at', null) is timestamp) ||
+          (('auth_time' in request.auth.token) &&
+           request.auth.token.auth_time * 1000 >= get(userPath).data.session_revoked_at.toMillis())
+        )
       );
+    }
+
+    // Strict admin/owner check: requires server-issued custom claim role in ['admin', 'owner']
+    // or immutable server-managed users/{uid}.role in ['admin', 'owner'], AND non-revoked status.
+    function isAdmin() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return isSignedIn() &&
+        notRevoked(request.auth.uid) && (
+          request.auth.token.get('role', '') in ['admin', 'owner'] ||
+          (exists(userPath) && get(userPath).data.get('role', 'user') in ['admin', 'owner'])
+        );
     }
 
     function isValidGstin(gstin) {
@@ -32,20 +47,45 @@ service cloud.firestore {
         eid.matches('^[A-Za-z0-9][A-Za-z0-9/_-]{3,31}$');
     }
 
-    // User role registry: regular users default to role = 'user' and CANNOT escalate to 'admin'.
+    function isValidTimestampNow(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // User role registry:
+    // - Regular users default strictly to role = 'user' with allowlisted fields only.
+    // - Regular users CANNOT escalate role, flip disabled, clear session_revoked_at, or add extra fields.
     match /users/{uid} {
-      allow read: if isOwner(uid) || isAdmin();
+      allow read: if (isOwner(uid) && notRevoked(uid)) || isAdmin();
       allow create: if isOwner(uid) &&
-        request.resource.data.role == 'user';
-      allow update: if (isOwner(uid) &&
-        request.resource.data.role == resource.data.role) || isAdmin();
+        request.resource.data.keys().hasOnly([
+          'role', 'display_name', 'email', 'updated_at'
+        ]) &&
+        request.resource.data.role == 'user' &&
+        request.resource.data.display_name is string &&
+        request.resource.data.display_name.size() <= 80 &&
+        request.resource.data.email is string &&
+        request.resource.data.email.size() <= 120 &&
+        isValidTimestampNow(request.resource.data.updated_at);
+      allow update: if (
+        isOwner(uid) &&
+        notRevoked(uid) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'display_name', 'email', 'updated_at'
+        ]) &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.display_name is string &&
+        request.resource.data.display_name.size() <= 80 &&
+        request.resource.data.email is string &&
+        request.resource.data.email.size() <= 120 &&
+        isValidTimestampNow(request.resource.data.updated_at)
+      ) || isAdmin();
       allow delete: if isAdmin();
     }
 
     // Separate Business Profiles collection: users can create/update ONLY their own business profile.
     match /business_profiles/{uid} {
-      allow read: if isOwner(uid) || isAdmin();
-      allow create, update: if (isOwner(uid) || isAdmin()) &&
+      allow read: if (isOwner(uid) && notRevoked(uid)) || isAdmin();
+      allow create, update: if ((isOwner(uid) && notRevoked(uid)) || isAdmin()) &&
         request.resource.data.keys().hasOnly([
           'user_id', 'gst_holder_name', 'gst_number',
           'profile_type', 'gst_status', 'config_version', 'updated_at'
@@ -55,6 +95,9 @@ service cloud.firestore {
         request.resource.data.gst_holder_name is string &&
         request.resource.data.gst_holder_name.size() >= 2 &&
         request.resource.data.gst_holder_name.size() <= 80 &&
+        request.resource.data.config_version is int &&
+        request.resource.data.config_version >= 1 &&
+        isValidTimestampNow(request.resource.data.updated_at) &&
         (
           (request.resource.data.gst_number == '' &&
            request.resource.data.gst_status == 'Pending / No GST') ||
@@ -66,8 +109,8 @@ service cloud.firestore {
 
     // Separate Student Profiles collection: Enrolment ID is NEVER stored as GSTIN.
     match /student_profiles/{uid} {
-      allow read: if isOwner(uid) || isAdmin();
-      allow create, update: if (isOwner(uid) || isAdmin()) &&
+      allow read: if (isOwner(uid) && notRevoked(uid)) || isAdmin();
+      allow create, update: if ((isOwner(uid) && notRevoked(uid)) || isAdmin()) &&
         request.resource.data.keys().hasOnly([
           'user_id', 'student_name', 'enrolment_id',
           'profile_type', 'config_version', 'updated_at'
@@ -77,6 +120,9 @@ service cloud.firestore {
         request.resource.data.student_name is string &&
         request.resource.data.student_name.size() >= 2 &&
         request.resource.data.student_name.size() <= 80 &&
+        request.resource.data.config_version is int &&
+        request.resource.data.config_version >= 1 &&
+        isValidTimestampNow(request.resource.data.updated_at) &&
         isValidEnrolmentId(request.resource.data.enrolment_id);
       allow delete: if isAdmin();
     }
@@ -94,10 +140,16 @@ service cloud.firestore {
       allow read, write: if isAdmin();
     }
 
-    // Separate configuration document: readable by signed-in clients, writable ONLY by admin.
+    // Separate configuration document: readable by signed-in non-revoked clients, writable ONLY by admin.
     match /app_config/{configId} {
-      allow read: if isSignedIn();
-      allow write: if isAdmin();
+      allow read: if isSignedIn() && notRevoked(request.auth.uid);
+      allow create, update: if isAdmin() &&
+        request.resource.data.keys().hasOnly([
+          'feature_product_refund', 'show_website_control', 'config_version', 'updated_at'
+        ]) &&
+        request.resource.data.feature_product_refund is bool &&
+        isValidTimestampNow(request.resource.data.updated_at);
+      allow delete: if false;
     }
 
     // Emergency Voice Lock — Private Owner-Only state.
@@ -120,8 +172,7 @@ service cloud.firestore {
         ]) &&
         request.resource.data.duration_days in [4, 6] &&
         request.resource.data.activated_by_owner_uid == request.auth.uid &&
-        request.resource.data.updated_at is timestamp &&
-        request.resource.data.updated_at <= request.time &&
+        isValidTimestampNow(request.resource.data.updated_at) &&
         (
           request.resource.data.owner_verification_locked == false ||
           request.resource.data.owner_verification_expires_at > request.time
@@ -135,7 +186,6 @@ service cloud.firestore {
 
     // Public Website Maintenance Timer — STRICT PRIVACY:
     // Allows public read of ONLY generic restriction fields.
-    // Owner Verification lock name, status, phrase hash, and private fields are strictly forbidden.
     match /public_website_status/{docId} {
       allow read: if true;
       allow create, update: if isAdmin() &&
@@ -148,12 +198,11 @@ service cloud.firestore {
         request.resource.data.restricted is bool &&
         request.resource.data.label is string &&
         request.resource.data.label.size() <= 80 &&
-        request.resource.data.updated_at is timestamp &&
-        request.resource.data.updated_at <= request.time;
+        isValidTimestampNow(request.resource.data.updated_at);
       allow delete: if false;
     }
 
-    // Products catalog: readable by signed-in users/public, writable ONLY by admin/owner.
+    // Products catalog: readable publicly, writable ONLY by verified admin/owner.
     match /products/{productId} {
       allow read: if true;
       allow write: if isAdmin();
@@ -161,17 +210,127 @@ service cloud.firestore {
 
     // Customer refund requests — STRICT backend enforcement:
     // Creation is permitted ONLY when BOTH global app_config/remote.feature_product_refund == true
-    // AND the referenced product's refund_enabled == true.
+    // AND the referenced product's refund_enabled == true, with strict schema validation.
     match /refund_requests/{requestId} {
-      allow read: if (isSignedIn() && resource.data.user_id == request.auth.uid) || isAdmin();
+      allow read: if (isSignedIn() && notRevoked(request.auth.uid) && resource.data.user_id == request.auth.uid) || isAdmin();
       allow create: if isSignedIn() &&
+        notRevoked(request.auth.uid) &&
+        request.resource.data.keys().hasOnly([
+          'user_id', 'product_id', 'reason', 'status', 'updated_at'
+        ]) &&
         request.resource.data.user_id == request.auth.uid &&
+        request.resource.data.product_id is string &&
+        request.resource.data.product_id.size() >= 1 &&
+        request.resource.data.product_id.size() <= 100 &&
+        request.resource.data.reason is string &&
+        request.resource.data.reason.size() <= 400 &&
         request.resource.data.status == 'requested' &&
+        isValidTimestampNow(request.resource.data.updated_at) &&
         exists(/databases/$(database)/documents/app_config/remote) &&
         get(/databases/$(database)/documents/app_config/remote).data.feature_product_refund == true &&
         exists(/databases/$(database)/documents/products/$(request.resource.data.product_id)) &&
         get(/databases/$(database)/documents/products/$(request.resource.data.product_id)).data.refund_enabled == true;
       allow update, delete: if isAdmin();
+    }
+
+    // Consent-based Remote Sessions — STRICT transparency & anti-abuse enforcement:
+    // - No session can be created directly in 'active' state or with consent_granted = true.
+    // - ONLY the target user (isOwner(user_id)) can grant consent to transition pending -> active.
+    // - The target user can monitor and immediately revoke/terminate any session at any time.
+    // - Revoked/ended sessions cannot be re-activated.
+    match /remote_sessions/{sessionId} {
+      allow read: if isSignedIn() && notRevoked(request.auth.uid) && (
+        resource.data.user_id == request.auth.uid ||
+        resource.data.controller_uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isAdmin() &&
+        request.resource.data.keys().hasOnly([
+          'user_id', 'controller_uid', 'controller_label',
+          'purpose', 'allowed_actions', 'consent_granted',
+          'status', 'expires_at', 'updated_at'
+        ]) &&
+        request.resource.data.user_id is string &&
+        request.resource.data.user_id.size() >= 1 &&
+        request.resource.data.user_id.size() <= 128 &&
+        request.resource.data.controller_uid == request.auth.uid &&
+        request.resource.data.controller_label is string &&
+        request.resource.data.controller_label.size() >= 2 &&
+        request.resource.data.controller_label.size() <= 80 &&
+        request.resource.data.purpose is string &&
+        request.resource.data.purpose.size() >= 5 &&
+        request.resource.data.purpose.size() <= 200 &&
+        request.resource.data.allowed_actions is list &&
+        request.resource.data.allowed_actions.size() >= 1 &&
+        request.resource.data.allowed_actions.size() <= 10 &&
+        request.resource.data.consent_granted == false &&
+        request.resource.data.status == 'pending_consent' &&
+        request.resource.data.expires_at is timestamp &&
+        request.resource.data.expires_at > request.time &&
+        isValidTimestampNow(request.resource.data.updated_at);
+      allow update: if (
+        // Target user explicitly grants consent (pending_consent -> active only).
+        isOwner(resource.data.user_id) &&
+        notRevoked(request.auth.uid) &&
+        resource.data.status == 'pending_consent' &&
+        resource.data.expires_at > request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'consent_granted', 'status', 'updated_at'
+        ]) &&
+        request.resource.data.consent_granted == true &&
+        request.resource.data.status == 'active' &&
+        isValidTimestampNow(request.resource.data.updated_at)
+      ) || (
+        // Target user immediately revokes/terminates any non-ended session.
+        isOwner(resource.data.user_id) &&
+        notRevoked(request.auth.uid) &&
+        resource.data.status in ['pending_consent', 'active'] &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'consent_granted', 'status', 'updated_at'
+        ]) &&
+        request.resource.data.consent_granted == false &&
+        request.resource.data.status == 'revoked' &&
+        isValidTimestampNow(request.resource.data.updated_at)
+      ) || (
+        // Controller or Admin can only END a session (never self-grant consent or reopen).
+        (isAdmin() || (isSignedIn() && notRevoked(request.auth.uid) && resource.data.controller_uid == request.auth.uid)) &&
+        resource.data.status in ['pending_consent', 'active'] &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'consent_granted', 'status', 'updated_at'
+        ]) &&
+        request.resource.data.consent_granted == false &&
+        request.resource.data.status == 'ended' &&
+        isValidTimestampNow(request.resource.data.updated_at)
+      );
+      allow delete: if false;
+    }
+
+    // Immutable, tamper-proof Security Audit Logs for privileged & remote-control actions.
+    match /security_audit_logs/{logId} {
+      allow read: if isAdmin() || (
+        isSignedIn() &&
+        notRevoked(request.auth.uid) &&
+        resource.data.target_uid == request.auth.uid
+      );
+      allow create: if isSignedIn() &&
+        notRevoked(request.auth.uid) &&
+        request.resource.data.keys().hasOnly([
+          'actor_uid', 'target_uid', 'action', 'outcome', 'details', 'created_at'
+        ]) &&
+        request.resource.data.actor_uid == request.auth.uid &&
+        request.resource.data.target_uid is string &&
+        request.resource.data.target_uid.size() >= 1 &&
+        request.resource.data.target_uid.size() <= 128 &&
+        request.resource.data.action is string &&
+        request.resource.data.action.size() >= 2 &&
+        request.resource.data.action.size() <= 80 &&
+        request.resource.data.outcome in [
+          'allowed', 'denied', 'consent_granted', 'revoked', 'ended', 'error'
+        ] &&
+        request.resource.data.details is string &&
+        request.resource.data.details.size() <= 300 &&
+        isValidTimestampNow(request.resource.data.created_at);
+      allow update, delete: if false;
     }
 
     // Fail-closed default deny for everything else.

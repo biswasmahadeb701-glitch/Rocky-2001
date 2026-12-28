@@ -100,3 +100,43 @@ data class FirestoreRefundRequest(
     @get:PropertyName("updated_at") @set:PropertyName("updated_at")
     var updatedAt: Timestamp? = null
 )
+
+@Keep
+@IgnoreExtraProperties
+data class FirestoreRemoteSession(
+    @DocumentId val id: String = "",
+    @get:PropertyName("user_id") @set:PropertyName("user_id")
+    var userId: String = "",
+    @get:PropertyName("controller_uid") @set:PropertyName("controller_uid")
+    var controllerUid: String = "",
+    @get:PropertyName("controller_label") @set:PropertyName("controller_label")
+    var controllerLabel: String = "",
+    val purpose: String = "",
+    @get:PropertyName("allowed_actions") @set:PropertyName("allowed_actions")
+    var allowedActions: List<String> = emptyList(),
+    @get:PropertyName("consent_granted") @set:PropertyName("consent_granted")
+    var consentGranted: Boolean = false,
+    val status: String = "pending_consent",
+    @get:PropertyName("expires_at") @set:PropertyName("expires_at")
+    var expiresAt: Timestamp? = null,
+    @ServerTimestamp
+    @get:PropertyName("updated_at") @set:PropertyName("updated_at")
+    var updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class FirestoreSecurityAuditLog(
+    @DocumentId val id: String = "",
+    @get:PropertyName("actor_uid") @set:PropertyName("actor_uid")
+    var actorUid: String = "",
+    @get:PropertyName("target_uid") @set:PropertyName("target_uid")
+    var targetUid: String = "",
+    val action: String = "",
+    val outcome: String = "allowed",
+    val details: String = "",
+    @ServerTimestamp
+    @get:PropertyName("created_at") @set:PropertyName("created_at")
+    var createdAt: Timestamp? = null
+)
+

@@ -9,6 +9,9 @@ import com.example.data.local.AppPreferences
 import com.example.data.local.ConfigCheckpointEntity
 import com.example.data.local.SystemHealthLogEntity
 import com.example.data.repository.SubhomRepository
+import com.example.security.RateLimitDecision
+import com.example.security.SlidingWindowRateLimiter
+import com.example.website.PasswordHasher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
@@ -77,15 +80,21 @@ class AdminCommandController(
     private val _diagnosingLogId = MutableStateFlow<Long?>(null)
     val diagnosingLogId: StateFlow<Long?> = _diagnosingLogId.asStateFlow()
 
+    private val pinAttemptLimiter = SlidingWindowRateLimiter(maxRequests = 5, windowMs = 60_000L)
+
     fun unlockOrSetupAdminPin(pinInput: String, existingHash: String): Result<Unit> {
         val clean = pinInput.trim()
         if (clean.length !in 4..8 || !clean.all { it.isDigit() }) {
             return Result.failure(IllegalArgumentException("Enter a 4 to 8 digit numeric Admin PIN."))
         }
-        val hashed = SelfHealingEngine.sha256("subhom_admin:$clean")
+        val rate = pinAttemptLimiter.checkAndRecord("admin_pin_unlock")
+        if (rate is RateLimitDecision.Throttled) {
+            return Result.failure(IllegalStateException("Too many PIN attempts. ${rate.reason}"))
+        }
         return if (existingHash.isBlank()) {
+            val strongHash = PasswordHasher.hashPin(clean)
             scope.launch {
-                prefs.setAdminPinHash(hashed)
+                prefs.setAdminPinHash(strongHash)
                 repo.insertSystemHealthLog(
                     SystemHealthLogEntity(
                         severity = "INFO",
@@ -93,15 +102,21 @@ class AdminCommandController(
                         source = "AdminAuth",
                         issue = "First-time Admin Security PIN configured",
                         rootCause = "Initial owner security enrollment",
-                        repairAction = "Stored SHA-256 salted Admin PIN hash",
+                        repairAction = "Stored PBKDF2-HMAC-SHA256 salted Admin PIN hash",
                         verificationStatus = "VERIFIED"
                     )
                 )
             }
+            pinAttemptLimiter.reset("admin_pin_unlock")
             _adminUnlocked.value = true
             onToast("Admin PIN saved & console unlocked")
             Result.success(Unit)
-        } else if (hashed == existingHash) {
+        } else if (PasswordHasher.verifyPin(clean, existingHash)) {
+            if (!existingHash.startsWith("pbkdf2$")) {
+                val upgraded = PasswordHasher.hashPin(clean)
+                scope.launch { prefs.setAdminPinHash(upgraded) }
+            }
+            pinAttemptLimiter.reset("admin_pin_unlock")
             _adminUnlocked.value = true
             onToast("Admin Console unlocked")
             Result.success(Unit)
@@ -344,6 +359,11 @@ class AdminCommandController(
     }
 
     fun restoreCheckpoint(checkpoint: ConfigCheckpointEntity) {
+        if (!_adminUnlocked.value) {
+            _uiState.value = AiCommandUiState.Error("Admin authentication required before restoring configuration checkpoints.")
+            onToast("Unlock Admin Console first to restore a checkpoint")
+            return
+        }
         scope.launch {
             repo.restoreCheckpoint(checkpoint)
             repo.insertSystemHealthLog(

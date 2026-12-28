@@ -9,12 +9,12 @@
   "entities": {
     "users": {
       "path": "users/{uid}",
-      "description": "User role registry; clients default to role='user' and cannot escalate.",
-      "fields": ["role", "display_name", "email", "updated_at"]
+      "description": "User role registry; clients default strictly to role='user' with allowlisted fields and cannot escalate, clear disabled, or alter session_revoked_at.",
+      "fields": ["role", "display_name", "email", "disabled", "session_revoked_at", "updated_at"]
     },
     "business_profiles": {
       "path": "business_profiles/{uid}",
-      "description": "Per-user business GST profile strictly isolated by owner UID or admin.",
+      "description": "Per-user business GST profile strictly isolated by non-revoked owner UID or admin.",
       "fields": ["user_id", "gst_holder_name", "gst_number", "profile_type", "gst_status", "config_version", "updated_at"]
     },
     "student_profiles": {
@@ -39,8 +39,8 @@
     },
     "app_config": {
       "path": "app_config/{configId}",
-      "description": "Remote feature config (readable by signed-in users, writable only by admin).",
-      "fields": ["feature_product_refund", "config_version", "updated_at"]
+      "description": "Remote feature config (readable by non-revoked signed-in users, writable only by verified admin/owner).",
+      "fields": ["feature_product_refund", "show_website_control", "config_version", "updated_at"]
     },
     "emergency_lock_private": {
       "path": "emergency_lock_private/{docId}",
@@ -54,12 +54,22 @@
     },
     "products": {
       "path": "products/{productId}",
-      "description": "Product catalog (public read, admin write)."
+      "description": "Product catalog (public read, verified admin/owner write)."
     },
     "refund_requests": {
       "path": "refund_requests/{requestId}",
-      "description": "Refund requests allowed only when BOTH app_config/remote.feature_product_refund and products/{productId}.refund_enabled are true.",
+      "description": "Refund requests allowed only when BOTH app_config/remote.feature_product_refund and products/{productId}.refund_enabled are true with strict field validation.",
       "fields": ["user_id", "product_id", "reason", "status", "updated_at"]
+    },
+    "remote_sessions": {
+      "path": "remote_sessions/{sessionId}",
+      "description": "Consent-based remote sessions. Admins may only create pending_consent requests; only the target user can grant consent (pending_consent -> active) or immediately revoke (status -> revoked). No deletion allowed.",
+      "fields": ["user_id", "controller_uid", "controller_label", "purpose", "allowed_actions", "consent_granted", "status", "expires_at", "updated_at"]
+    },
+    "security_audit_logs": {
+      "path": "security_audit_logs/{logId}",
+      "description": "Immutable append-only security audit trail for privileged and remote-control operations (update/delete forbidden).",
+      "fields": ["actor_uid", "target_uid", "action", "outcome", "details", "created_at"]
     }
   }
 }

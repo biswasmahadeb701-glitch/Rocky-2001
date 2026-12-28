@@ -48,6 +48,9 @@ data class RemoteFeatureFlags(
 object WebsiteControlApiClient {
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 10_000
+    private const val MAX_REDIRECT_HOPS = 4
+    private val adminMutationLimiter = com.example.security.SlidingWindowRateLimiter(maxRequests = 12, windowMs = 60_000L)
+    private val SAFE_PATH_REGEX = Regex("^/[A-Za-z0-9/_\\-.?=&%]*$")
 
     suspend fun pingWebsiteHealth(domainOrUrl: String): WebsiteHealthCheckResult = withContext(Dispatchers.IO) {
         val raw = domainOrUrl.trim().let {
@@ -64,24 +67,54 @@ object WebsiteControlApiClient {
             )
         }
         val start = System.currentTimeMillis()
-        var conn: HttpURLConnection? = null
+        var currentUrl = validated
+        var hops = 0
         try {
-            conn = (URL(validated).openConnection() as HttpURLConnection).apply {
-                requestMethod = "HEAD"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "SubhomBazaarAdmin/1.0")
+            while (hops <= MAX_REDIRECT_HOPS) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "HEAD"
+                        connectTimeout = CONNECT_TIMEOUT_MS
+                        readTimeout = READ_TIMEOUT_MS
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", "SubhomMarketClient/1.0")
+                    }
+                    val code = conn.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val nextLoc = conn.getHeaderField("Location")?.trim().orEmpty()
+                        val safeNext = InputSanitizer.validateSafeHttpsUrl(nextLoc).getOrElse { err ->
+                            return@withContext WebsiteHealthCheckResult(
+                                reachable = false,
+                                statusCode = code,
+                                latencyMs = System.currentTimeMillis() - start,
+                                targetUrl = currentUrl,
+                                message = "Blocked unsafe redirect: ${err.message}"
+                            )
+                        }
+                        currentUrl = safeNext
+                        hops++
+                        continue
+                    }
+                    val latency = System.currentTimeMillis() - start
+                    val ok = code in 200..399
+                    return@withContext WebsiteHealthCheckResult(
+                        reachable = ok,
+                        statusCode = code,
+                        latencyMs = latency,
+                        targetUrl = currentUrl,
+                        message = if (ok) "Online (HTTP $code, ${latency}ms)" else "Responded with HTTP $code (${latency}ms)"
+                    )
+                } finally {
+                    conn?.disconnect()
+                }
             }
-            val code = conn.responseCode
-            val latency = System.currentTimeMillis() - start
-            val ok = code in 200..399
             WebsiteHealthCheckResult(
-                reachable = ok,
-                statusCode = code,
-                latencyMs = latency,
-                targetUrl = validated,
-                message = if (ok) "Online (HTTP $code, ${latency}ms)" else "Responded with HTTP $code (${latency}ms)"
+                reachable = false,
+                statusCode = 0,
+                latencyMs = System.currentTimeMillis() - start,
+                targetUrl = currentUrl,
+                message = "Too many redirects while checking site health."
             )
         } catch (e: Exception) {
             val latency = System.currentTimeMillis() - start
@@ -89,11 +122,9 @@ object WebsiteControlApiClient {
                 reachable = false,
                 statusCode = 0,
                 latencyMs = latency,
-                targetUrl = validated,
+                targetUrl = currentUrl,
                 message = "Unreachable: ${e.message ?: e::class.java.simpleName}"
             )
-        } finally {
-            conn?.disconnect()
         }
     }
 
@@ -170,17 +201,24 @@ object WebsiteControlApiClient {
             return@withContext ApiSyncResult(false, 0, err.message ?: "Invalid HTTPS API base URL")
         }
         val safePath = endpointPath.trim().let { if (it.startsWith("/")) it else "/$it" }
+        if (safePath.contains("..") || safePath.contains('\r') || safePath.contains('\n') || !SAFE_PATH_REGEX.matches(safePath)) {
+            return@withContext ApiSyncResult(false, 400, "Blocked invalid API endpoint path.")
+        }
+        val rateCheck = adminMutationLimiter.checkAndRecord("admin_api:$safePath")
+        if (rateCheck is com.example.security.RateLimitDecision.Throttled) {
+            return@withContext ApiSyncResult(false, 429, rateCheck.reason)
+        }
         var conn: HttpURLConnection? = null
         try {
             conn = (URL("$cleanBase$safePath").openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")
-                setRequestProperty("X-Client-Role", WebsiteControlAccessGate.OWNER_ROLE)
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(jsonBody)
@@ -220,6 +258,10 @@ object WebsiteControlApiClient {
         }
         if (token.isBlank()) {
             return@withContext ApiSyncResult(false, 0, "Configure a GitHub Actions token in Security Settings first.")
+        }
+        val dispatchRate = adminMutationLimiter.checkAndRecord("github_dispatch:$owner/$repo")
+        if (dispatchRate is com.example.security.RateLimitDecision.Throttled) {
+            return@withContext ApiSyncResult(false, 429, dispatchRate.reason)
         }
         val endpoint = "https://api.github.com/repos/${owner.trim()}/${repo.trim()}/actions/workflows/${workflowFile.trim()}/dispatches"
         val body = "{\"ref\":\"${MiniJson.escape(ref.trim().ifEmpty { "main" })}\",\"inputs\":$inputsJson}"

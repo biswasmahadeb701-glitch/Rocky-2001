@@ -98,6 +98,7 @@ fun AccountScreen(
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
     var showGstInfoDialog by remember { mutableStateOf(false) }
     var showCloudSyncDialog by remember { mutableStateOf(false) }
+    var showDataProtectionDialog by remember { mutableStateOf(false) }
     var showAvatarRationale by remember { mutableStateOf(false) }
     var pendingCamUri by remember { mutableStateOf<Uri?>(null) }
     val firebaseUser by rememberFirebaseCurrentUser()
@@ -280,6 +281,13 @@ fun AccountScreen(
         FirebaseCloudSyncDialog(
             onDismiss = { showCloudSyncDialog = false },
             onMessage = { msg -> viewModel.emitToast(msg) }
+        )
+    }
+
+    if (showDataProtectionDialog) {
+        com.example.ui.components.DataProtectionAndSecurityDialog(
+            onDismiss = { showDataProtectionDialog = false },
+            onToast = { msg -> viewModel.emitToast(msg) }
         )
     }
 
@@ -674,6 +682,16 @@ fun AccountScreen(
                     badge = if (firebaseUser != null) "Connected" else "Google",
                     onClick = { showCloudSyncDialog = true },
                     testTag = "firebase_cloud_sync_row"
+                )
+            }
+            item {
+                AccountMenuRow(
+                    icon = Icons.Outlined.VerifiedUser,
+                    title = if (lang == "bn") "ব্যাকআপ, রিস্টোর ও নিরাপত্তা" else "Backup, Restore & Security",
+                    subtitle = if (lang == "bn") "অটো ব্যাকআপ, সেফ মার্জ, ভার্সন হিস্টোরি ও রিমোট কনসেন্ট" else "Auto backup, safe merge, versions, one-click restore & access consent",
+                    badge = "Safe",
+                    onClick = { showDataProtectionDialog = true },
+                    testTag = "data_protection_security_row"
                 )
             }
             if (showWebsiteControl) {

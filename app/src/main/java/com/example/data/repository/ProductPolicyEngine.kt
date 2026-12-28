@@ -79,13 +79,13 @@ object ProductRbacPolicy {
     fun canMutateProductConfig(
         isLoggedIn: Boolean,
         userRole: String,
-        ownerAccessEnabled: Boolean = false
+        @Suppress("UNUSED_PARAMETER") ownerAccessEnabled: Boolean = false
     ): ProductAccessDecision {
         if (!isLoggedIn) {
             return ProductAccessDecision.Denied("Sign in with an authorized Owner, Admin, or Seller account.")
         }
         val normalized = userRole.trim().lowercase()
-        if (normalized in PRIVILEGED_ROLES || ownerAccessEnabled) {
+        if (normalized in PRIVILEGED_ROLES) {
             return ProductAccessDecision.Allowed
         }
         return ProductAccessDecision.Denied(
