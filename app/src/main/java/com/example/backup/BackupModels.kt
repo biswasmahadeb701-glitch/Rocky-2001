@@ -104,7 +104,10 @@ data class BackupVersionEntry(
     val recordCount: Int,
     val sourceFileName: String = "data.json",
     val note: String = ""
-)
+) {
+    val timestampVersionId: String
+        get() = if (timestampId.isNotBlank()) "backup_$timestampId" else version
+}
 
 /**
  * Append-only operation record persisted in `History/update_log.json`.
@@ -132,6 +135,15 @@ data class BackupVerificationReport(
     val recordCount: Int,
     val message: String
 )
+
+data class BackupSuiteVerificationSummary(
+    val totalBackups: Int,
+    val validCount: Int,
+    val corruptedCount: Int,
+    val reports: List<BackupVerificationReport>
+) {
+    val allValid: Boolean get() = totalBackups > 0 && corruptedCount == 0
+}
 
 /**
  * Result returned by every transaction-protected update, merge, backup, or restore operation.

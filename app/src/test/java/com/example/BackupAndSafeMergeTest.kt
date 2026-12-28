@@ -166,4 +166,58 @@ class BackupAndSafeMergeTest {
         assertEquals(expected, mgr.readCurrentDataText())
         assertEquals(2, readRecords(mgr.readCurrentDataText()).size)
     }
+
+    @Test
+    fun scenario9_verifyAllBackupsDetectsTamperedFileAndRefusesRestore() {
+        var ts = 1_700_000_000_000L
+        val mgr = newManager(clockMs = { ts += 1500L; ts })
+        mgr.ensureInitialized("""{"records":[{"id":"p1","name":"Clean V1"}]}""")
+        val v1Entry = mgr.listBackups().first { it.version == "v1.0.0" }
+        mgr.performSafeMergeUpdate("""{"records":[{"id":"p2","name":"Clean V2"}]}""")
+
+        // Tamper directly with v1.0.0 backup file
+        File(mgr.rootDir, v1Entry.relativeBackupPath).writeText("""{"records":[{"id":"p1","name":"Tampered"}]}""")
+
+        val suite = mgr.verifyAllBackups()
+        assertFalse(suite.allValid)
+        assertTrue(suite.corruptedCount >= 1)
+
+        val restoreAttempt = mgr.restoreBackup(v1Entry.version)
+        assertTrue(restoreAttempt is BackupTransactionResult.CancelledAndPreserved)
+        // Current data remains completely untouched at V2
+        assertEquals(2, readRecords(mgr.readCurrentDataText()).size)
+    }
+
+    @Test
+    fun scenario10_majorMinorVersionBumpsAndNamedFileIsolation() {
+        var ts = 1_700_000_000_000L
+        val mgr = newManager(clockMs = { ts += 1500L; ts })
+        mgr.ensureInitialized("""{"records":[{"id":"main1","name":"Main File"}]}""")
+        val mainContentBefore = mgr.readCurrentDataText()
+
+        val minorRes = mgr.performSafeMergeUpdate(
+            """{"records":[{"id":"main2","name":"Minor Addition"}]}""",
+            bumpType = VersionBumpType.MINOR
+        ) as BackupTransactionResult.Success
+        assertEquals("v1.1.0", minorRes.version)
+        assertTrue(minorRes.backupEntry!!.timestampVersionId.startsWith("backup_"))
+
+        val majorRes = mgr.performSafeMergeUpdate(
+            """{"records":[{"id":"main3","name":"Major Update"}]}""",
+            bumpType = VersionBumpType.MAJOR
+        ) as BackupTransactionResult.Success
+        assertEquals("v2.0.0", majorRes.version)
+
+        // Add separate named file and restore it without overwriting unrelated Current/data.json
+        val mainBeforeNamed = mgr.readCurrentDataText()
+        val namedRes = mgr.addOrUpdateNamedFile(
+            "catalog.json",
+            """{"records":[{"id":"c1","name":"Catalog Item"}]}"""
+        ) as BackupTransactionResult.Success
+        assertTrue(File(mgr.currentDir, "catalog.json").exists())
+        val restoreNamed = mgr.restoreBackup(namedRes.backupEntry!!.version)
+        assertTrue(restoreNamed is BackupTransactionResult.Success)
+        assertEquals(mainBeforeNamed, mgr.readCurrentDataText())
+        assertNotEquals(mainContentBefore, mainBeforeNamed)
+    }
 }

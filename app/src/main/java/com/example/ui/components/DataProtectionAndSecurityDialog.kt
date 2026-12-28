@@ -127,14 +127,14 @@ fun DataProtectionAndSecurityDialog(
                 showMergeInputDialog = false
                 jsonFilePicker.launch(arrayOf("application/json", "text/plain"))
             },
-            onMergeJson = { pastedJson ->
+            onMergeJson = { pastedJson, bumpType ->
                 showMergeInputDialog = false
                 runBackupAction {
                     manager.performSafeMergeUpdate(
                         incomingJsonText = pastedJson,
                         options = SafeMergeOptions(overwriteExistingRecords = false),
-                        bumpType = VersionBumpType.PATCH,
-                        operationNote = "Safe JSON merge from editor"
+                        bumpType = bumpType,
+                        operationNote = "Safe JSON merge (${bumpType.name.lowercase()} bump)"
                     )
                 }
             }
@@ -247,13 +247,19 @@ fun DataProtectionAndSecurityDialog(
                             }
                         },
                         onVerifyLatest = {
-                            val latest = snapshot.latestBackup
-                            if (latest == null) {
-                                showNotice("No backup exists yet to verify.", isError = true)
-                            } else {
-                                scope.launch {
-                                    val report = withContext(Dispatchers.IO) { manager.verifyBackupEntry(latest) }
-                                    showNotice("${report.version}: ${report.message}", isError = !report.valid)
+                            scope.launch {
+                                val summary = withContext(Dispatchers.IO) { manager.verifyAllBackups() }
+                                if (summary.totalBackups == 0) {
+                                    showNotice("No backups exist yet to verify.", isError = true)
+                                } else {
+                                    showNotice(
+                                        if (summary.allValid) {
+                                            "All ${summary.totalBackups} backup(s) verified OK • 0 corrupted."
+                                        } else {
+                                            "Integrity alert: ${summary.corruptedCount}/${summary.totalBackups} backup(s) failed SHA-256 verification!"
+                                        },
+                                        isError = !summary.allValid
+                                    )
                                 }
                             }
                         },
@@ -345,6 +351,7 @@ private fun BackupAndRestoreTab(
                     InfoRow("Last Backup Timestamp", snapshot.lastBackupTimestampIso)
                     InfoRow("Latest Backup", snapshot.latestBackup?.relativeBackupPath ?: "None yet")
                     InfoRow("Merge Safety", "overwriteExistingRecords: false")
+                    InfoRow("Folder Layout", "Current/ • Backups/ • History/")
                     Text(
                         snapshot.lastMergeStatus,
                         style = MaterialTheme.typography.bodySmall,
@@ -373,7 +380,7 @@ private fun BackupAndRestoreTab(
                 ) {
                     Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Verify", maxLines = 1)
+                    Text("Verify All", maxLines = 1)
                 }
             }
         }
@@ -420,8 +427,8 @@ private fun BackupAndRestoreTab(
                             Text("${entry.recordCount} records", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                         }
                         Text(entry.backupFilename, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("${entry.operationType.label} • ${entry.timestampIso}", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                        Text("SHA-256: ${entry.sha256.take(16)}…", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        Text("${entry.timestampVersionId} • ${entry.operationType.label}", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        Text("${entry.timestampIso} • SHA-256: ${entry.sha256.take(16)}…", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
                             OutlinedButton(
                                 onClick = { onVerifyVersion(entry) },
@@ -626,8 +633,9 @@ private fun SecurityAndConsentTab(
 private fun SafeMergeInputDialog(
     onDismiss: () -> Unit,
     onImportFile: () -> Unit,
-    onMergeJson: (String) -> Unit
+    onMergeJson: (String, VersionBumpType) -> Unit
 ) {
+    var selectedBump by remember { mutableStateOf(VersionBumpType.PATCH) }
     var jsonText by remember {
         mutableStateOf(
             """
@@ -650,6 +658,17 @@ private fun SafeMergeInputDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
+                Text("Version Bump", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    VersionBumpType.entries.forEach { bump ->
+                        FilterChip(
+                            selected = selectedBump == bump,
+                            onClick = { selectedBump = bump },
+                            label = { Text(bump.name.lowercase().replaceFirstChar { it.uppercase() }, maxLines = 1) },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = jsonText,
                     onValueChange = { jsonText = it },
@@ -670,7 +689,7 @@ private fun SafeMergeInputDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onMergeJson(jsonText) },
+                onClick = { onMergeJson(jsonText, selectedBump) },
                 colors = ButtonDefaults.buttonColors(containerColor = MagentaPrimary),
                 modifier = Modifier.heightIn(min = 48.dp).testTag("confirm_safe_merge_btn")
             ) {

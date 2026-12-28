@@ -390,9 +390,10 @@ class BackupProtectionManager(
             )
         }
 
+        val restoreTargetFile = File(currentDir, sanitizeFileName(targetEntry.sourceFileName))
         val currentVersion = readCurrentVersionString()
-        val hadCurrent = currentDataFile.exists()
-        val currentContent = if (hadCurrent) currentDataFile.readText(Charsets.UTF_8) else null
+        val hadCurrent = restoreTargetFile.exists()
+        val currentContent = if (hadCurrent) restoreTargetFile.readText(Charsets.UTF_8) else null
 
         // Mandatory safety backup of CURRENT state before restoring
         var safetyBackup: BackupVersionEntry? = null
@@ -401,7 +402,7 @@ class BackupProtectionManager(
                 sourceContent = currentContent,
                 versionLabel = allocateUniqueBackupFolderName("${currentVersion}_pre_restore"),
                 operationType = BackupOperationType.PRE_RESTORE_SAFETY_BACKUP,
-                note = "Protected current state ($currentVersion) before restoring ${targetEntry.version}"
+                note = "Protected current state ($currentVersion) of ${restoreTargetFile.name} before restoring ${targetEntry.version}"
             ).getOrElse { err ->
                 return cancelAndLog(
                     "Pre-Restore Safety Backup",
@@ -417,15 +418,24 @@ class BackupProtectionManager(
         val restoredPayload = backupFile.readText(Charsets.UTF_8)
 
         try {
-            beforeCommitWriteHook?.invoke(currentDataFile)
-            atomicWriteText(currentDataFile, restoredPayload)
+            beforeCommitWriteHook?.invoke(restoreTargetFile)
+            atomicWriteText(restoreTargetFile, restoredPayload)
             // Post-restore integrity check
-            val postSha = sha256(currentDataFile.readText(Charsets.UTF_8))
+            val postSha = sha256(restoreTargetFile.readText(Charsets.UTF_8))
             if (postSha != targetEntry.sha256) {
                 throw IOException("Post-restore SHA-256 mismatch.")
             }
         } catch (e: Exception) {
-            val rolledBack = restoreRawContentOnFailure(hadCurrent, currentContent)
+            val rolledBack = try {
+                if (hadCurrent && currentContent != null) {
+                    atomicWriteText(restoreTargetFile, currentContent)
+                    sha256(restoreTargetFile.readText(Charsets.UTF_8)) == sha256(currentContent)
+                } else {
+                    true
+                }
+            } catch (_: Exception) {
+                false
+            }
             return cancelAndLog(
                 "Restore Write & Verify",
                 "Restore failed (${e.message}); previous current state retained.",
@@ -435,7 +445,9 @@ class BackupProtectionManager(
             )
         }
 
-        writeCurrentVersionState(targetEntry.version, targetEntry.sha256, targetEntry.recordCount)
+        if (restoreTargetFile.name == currentDataFile.name) {
+            writeCurrentVersionState(targetEntry.version, targetEntry.sha256, targetEntry.recordCount)
+        }
         appendHistoryLog(
             UpdateLogEntry(
                 id = UUID.randomUUID().toString(),
@@ -445,7 +457,7 @@ class BackupProtectionManager(
                 status = "SUCCESS",
                 backupPath = targetEntry.relativeBackupPath,
                 sha256 = targetEntry.sha256,
-                details = "Restored ${targetEntry.version} (newer versions preserved; safety backup: ${safetyBackup?.relativeBackupPath ?: "none"})",
+                details = "Restored ${targetEntry.version} to Current/${restoreTargetFile.name} (newer versions preserved; safety backup: ${safetyBackup?.relativeBackupPath ?: "none"})",
                 preservedRecords = targetEntry.recordCount
             )
         )
@@ -454,7 +466,7 @@ class BackupProtectionManager(
             version = targetEntry.version,
             operationType = BackupOperationType.RESTORE,
             backupEntry = targetEntry,
-            message = "Restored ${targetEntry.version} and verified integrity. All newer backups remain safely preserved."
+            message = "Restored ${targetEntry.version} to Current/${restoreTargetFile.name} and verified integrity. All newer backups remain safely preserved."
         )
     }
 
@@ -514,6 +526,20 @@ class BackupProtectionManager(
             actualSha256 = actualSha,
             recordCount = SafeDataMerger.countRecords(parsed),
             message = if (shaMatch) "Verified OK • SHA-256 matches" else "Checksum mismatch! Backup may be modified."
+        )
+    }
+
+    /**
+     * Verifies SHA-256 and JSON structural integrity across every saved backup version.
+     */
+    fun verifyAllBackups(): BackupSuiteVerificationSummary {
+        val reports = listBackups().map { verifyBackupEntry(it) }
+        val validCount = reports.count { it.valid }
+        return BackupSuiteVerificationSummary(
+            totalBackups = reports.size,
+            validCount = validCount,
+            corruptedCount = reports.size - validCount,
+            reports = reports
         )
     }
 
@@ -660,6 +686,7 @@ class BackupProtectionManager(
             )
             val manifestMap = linkedMapOf<String, Any?>(
                 "version" to entry.version,
+                "timestampVersionId" to entry.timestampVersionId,
                 "timestampId" to entry.timestampId,
                 "timestampIso" to entry.timestampIso,
                 "backupFilename" to entry.backupFilename,
