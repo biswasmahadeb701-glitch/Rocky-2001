@@ -1,12 +1,12 @@
 {
-  "versionCode": 48,
-  "versionName": "1.0.47",
+  "versionCode": 49,
+  "versionName": "1.0.48",
   "apkUrl": "https://github.com/biswasmahadeb701-glitch/ROCKY-shopping-app/releases/latest/download/app-debug.apk",
   "downloadUrl": "https://github.com/biswasmahadeb701-glitch/ROCKY-shopping-app/releases/latest/download/app-debug.apk",
-  "sha256": "89276a081239fd755ada16cf68b50665f248be7ebd4c934c62c8f08f5cd43598",
-  "releaseNotes": "Version 1.0.46 (Build 47): Completed Automatic Backup, Safe Data Merging (overwriteExistingRecords: false), Semantic Versioning (Patch/Minor/Major + backup_YYYY-MM-DD_HH-mm-ss IDs), Verify All Backups, named-file isolated One-Click Restore, and full Security & Google Play compliance protections.",
+  "sha256": "cd60f8c99181877e2e70ce0c956ab82d2001d682ed5ad61e6c86f6d5f174fe15",
+  "releaseNotes": "Version 1.0.48 (Build 49): Strengthened sign-in and account protection with session rotation, automatic inactivity timeouts, stronger password hashing, login cooldown protection, replay-safe 2FA with single-use backup recovery codes, secret-safe logging, and safer HTTPS API handling.",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
-  "releaseDate": "2026-12-28",
+  "releaseDate": "2026-12-31",
   "releaseChannel": "stable"
 }

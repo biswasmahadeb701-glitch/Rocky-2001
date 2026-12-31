@@ -216,35 +216,53 @@ object InputSanitizer {
 }
 
 object PasswordHasher {
-    private const val ITERATIONS = 120_000
+    private const val ITERATIONS = 210_000
+    private const val MIN_ALLOWED_ITERATIONS = 1_000
+    private const val MAX_ALLOWED_ITERATIONS = 1_000_000
     private const val KEY_LENGTH_BITS = 256
     private const val SALT_BYTES = 16
     private val random = SecureRandom()
 
-    fun hashPin(pin: String): String {
+    fun hashPin(pin: String): String = hashSecret(pin)
+
+    fun verifyPin(pin: String, storedHash: String): Boolean = verifySecret(pin, storedHash)
+
+    fun hashPassword(password: String): String = hashSecret(password)
+
+    fun verifyPassword(password: String, storedHash: String): Boolean = verifySecret(password, storedHash)
+
+    fun hashSecret(secret: String): String {
         val salt = ByteArray(SALT_BYTES)
         random.nextBytes(salt)
-        val derived = derive(pin.toCharArray(), salt, ITERATIONS, KEY_LENGTH_BITS)
+        val derived = derive(secret.toCharArray(), salt, ITERATIONS, KEY_LENGTH_BITS)
         val encoder = Base64.getEncoder().withoutPadding()
         return "pbkdf2$${ITERATIONS}$${encoder.encodeToString(salt)}$${encoder.encodeToString(derived)}"
     }
 
-    fun verifyPin(pin: String, storedHash: String): Boolean {
+    fun verifySecret(secret: String, storedHash: String): Boolean {
         if (storedHash.isBlank()) return false
         if (storedHash.startsWith("pbkdf2$")) {
             val parts = storedHash.split("$")
             if (parts.size != 4) return false
             val iterations = parts[1].toIntOrNull() ?: return false
+            if (iterations !in MIN_ALLOWED_ITERATIONS..MAX_ALLOWED_ITERATIONS) return false
             val decoder = Base64.getDecoder()
             val salt = try { decoder.decode(parts[2]) } catch (_: Exception) { return false }
             val expected = try { decoder.decode(parts[3]) } catch (_: Exception) { return false }
-            val actual = derive(pin.toCharArray(), salt, iterations, expected.size * 8)
+            if (salt.isEmpty() || expected.isEmpty()) return false
+            val actual = derive(secret.toCharArray(), salt, iterations, expected.size * 8)
             return MessageDigest.isEqual(actual, expected)
         }
         // Backwards compatibility with legacy SHA-256 owner PIN hash format
-        val digest = MessageDigest.getInstance("SHA-256").digest("subhom_admin:$pin".toByteArray(Charsets.UTF_8))
+        val digest = MessageDigest.getInstance("SHA-256").digest("subhom_admin:$secret".toByteArray(Charsets.UTF_8))
         val hex = digest.joinToString("") { "%02x".format(it) }
         return MessageDigest.isEqual(hex.toByteArray(Charsets.UTF_8), storedHash.toByteArray(Charsets.UTF_8))
+    }
+
+    fun needsRehash(storedHash: String): Boolean {
+        if (!storedHash.startsWith("pbkdf2$")) return true
+        val iterations = storedHash.split("$").getOrNull(1)?.toIntOrNull() ?: return true
+        return iterations < ITERATIONS
     }
 
     private fun derive(chars: CharArray, salt: ByteArray, iterations: Int, keyBits: Int): ByteArray {
@@ -255,9 +273,11 @@ object PasswordHasher {
 
 /**
  * RFC 6238 TOTP (6-digit, 30s step, HMAC-SHA1) compatible with Google Authenticator and Authy.
+ * Includes anti-replay step tracking and cryptographically secure single-use backup recovery codes.
  */
 object TotpManager {
     private const val BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    private const val RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     private const val TIME_STEP_SECONDS = 30L
     private const val DIGITS = 6
     private val random = SecureRandom()
@@ -290,20 +310,68 @@ object TotpManager {
         codeInput: String,
         epochSeconds: Long = System.currentTimeMillis() / 1000L,
         windowSteps: Int = 1
-    ): Boolean {
+    ): Boolean = verifyCodeWithStep(secretBase32, codeInput, lastAcceptedStep = Long.MIN_VALUE, epochSeconds = epochSeconds, windowSteps = windowSteps) != null
+
+    /**
+     * Verifies a 6-digit TOTP code and rejects codes belonging to a previously consumed
+     * or earlier 30-second time step to prevent OTP replay attacks.
+     * Returns the accepted step counter on success, or null on failure/replay.
+     */
+    fun verifyCodeWithStep(
+        secretBase32: String,
+        codeInput: String,
+        lastAcceptedStep: Long,
+        epochSeconds: Long = System.currentTimeMillis() / 1000L,
+        windowSteps: Int = 1
+    ): Long? {
         val clean = codeInput.trim()
-        if (clean.length != DIGITS || !clean.all { it.isDigit() }) return false
+        if (clean.length != DIGITS || !clean.all { it.isDigit() }) return null
+        val baseStep = epochSeconds / TIME_STEP_SECONDS
         for (offset in -windowSteps..windowSteps) {
-            val expected = generateCode(secretBase32, epochSeconds + (offset * TIME_STEP_SECONDS))
+            val candidateStep = baseStep + offset
+            if (candidateStep <= lastAcceptedStep) continue
+            val expected = generateCode(secretBase32, candidateStep * TIME_STEP_SECONDS)
             if (expected.isNotEmpty() && MessageDigest.isEqual(
                     clean.toByteArray(Charsets.UTF_8),
                     expected.toByteArray(Charsets.UTF_8)
                 )
             ) {
-                return true
+                return candidateStep
             }
         }
-        return false
+        return null
+    }
+
+    /**
+     * Generates cryptographically secure single-use backup recovery codes (format XXXX-XXXX).
+     * Callers must display plaintext codes once and persist only their salted PBKDF2 hashes.
+     */
+    fun generateRecoveryCodes(count: Int = 8): List<String> {
+        val safeCount = count.coerceIn(4, 16)
+        return List(safeCount) {
+            val chars = CharArray(8) { RECOVERY_ALPHABET[random.nextInt(RECOVERY_ALPHABET.length)] }
+            "${String(chars, 0, 4)}-${String(chars, 4, 4)}"
+        }
+    }
+
+    fun normalizeRecoveryCode(raw: String): String =
+        raw.trim().uppercase().filter { it.isLetterOrDigit() }
+
+    /**
+     * Checks a user-entered backup recovery code against a list of salted PBKDF2 hashes.
+     * Returns Pair(matchedHash, remainingHashes) for single-use consumption, or null if invalid.
+     */
+    fun consumeRecoveryCode(
+        codeInput: String,
+        storedHashes: List<String>
+    ): Pair<String, List<String>>? {
+        val normalized = normalizeRecoveryCode(codeInput)
+        if (normalized.length != 8) return null
+        val matchedIndex = storedHashes.indexOfFirst { PasswordHasher.verifySecret(normalized, it) }
+        if (matchedIndex < 0) return null
+        val matched = storedHashes[matchedIndex]
+        val remaining = storedHashes.toMutableList().apply { removeAt(matchedIndex) }.toList()
+        return matched to remaining
     }
 
     fun buildOtpAuthUri(accountEmail: String, issuer: String, secretBase32: String): String {

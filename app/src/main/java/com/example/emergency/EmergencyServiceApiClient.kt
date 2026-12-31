@@ -588,12 +588,16 @@ object EmergencyServiceApiClient {
             return@withContext EmergencyApiResult(false, 0, null, err.message ?: "Only secure HTTPS URLs are allowed.")
         }
         val safePath = endpointPath.trim().let { if (it.startsWith("/")) it else "/$it" }
+        if (safePath.contains("..") || safePath.contains('\r') || safePath.contains('\n')) {
+            return@withContext EmergencyApiResult(false, 400, null, "Blocked invalid API endpoint path.")
+        }
         var conn: HttpURLConnection? = null
         try {
             conn = (URL("$cleanBase$safePath").openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
                 setRequestProperty("Accept", "application/json")
                 if (bearerToken.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")

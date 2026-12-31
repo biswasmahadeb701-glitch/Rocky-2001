@@ -9,8 +9,11 @@ import com.example.data.local.AppPreferences
 import com.example.data.local.ConfigCheckpointEntity
 import com.example.data.local.SystemHealthLogEntity
 import com.example.data.repository.SubhomRepository
-import com.example.security.RateLimitDecision
-import com.example.security.SlidingWindowRateLimiter
+import com.example.security.AccountLockoutGuard
+import com.example.security.LockoutCheckResult
+import com.example.security.LogRedactor
+import com.example.security.PasswordPolicyResult
+import com.example.security.PasswordPolicyValidator
 import com.example.website.PasswordHasher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -80,18 +83,36 @@ class AdminCommandController(
     private val _diagnosingLogId = MutableStateFlow<Long?>(null)
     val diagnosingLogId: StateFlow<Long?> = _diagnosingLogId.asStateFlow()
 
-    private val pinAttemptLimiter = SlidingWindowRateLimiter(maxRequests = 5, windowMs = 60_000L)
+    private val pinLockoutGuard = AccountLockoutGuard(maxAccountAttemptsPerWindow = 5, windowMs = 5 * 60_000L)
+    private var lastAdminActivityMs: Long = 0L
+    private val adminInactivityTimeoutMs: Long = 15 * 60_000L
+
+    private fun ensureActiveAdminSession(): Boolean {
+        if (!_adminUnlocked.value) return false
+        val now = System.currentTimeMillis()
+        if (lastAdminActivityMs > 0L && (now - lastAdminActivityMs) > adminInactivityTimeoutMs) {
+            lockAdminConsole()
+            onToast("Admin Console auto-locked after 15 minutes of inactivity.")
+            return false
+        }
+        lastAdminActivityMs = now
+        return true
+    }
 
     fun unlockOrSetupAdminPin(pinInput: String, existingHash: String): Result<Unit> {
         val clean = pinInput.trim()
         if (clean.length !in 4..8 || !clean.all { it.isDigit() }) {
             return Result.failure(IllegalArgumentException("Enter a 4 to 8 digit numeric Admin PIN."))
         }
-        val rate = pinAttemptLimiter.checkAndRecord("admin_pin_unlock")
-        if (rate is RateLimitDecision.Throttled) {
-            return Result.failure(IllegalStateException("Too many PIN attempts. ${rate.reason}"))
+        val gate = pinLockoutGuard.checkAllowed("admin_console", "device")
+        if (gate is LockoutCheckResult.LockedOut) {
+            return Result.failure(IllegalStateException(gate.reason))
         }
         return if (existingHash.isBlank()) {
+            val policy = PasswordPolicyValidator.validateNewPin(clean)
+            if (policy is PasswordPolicyResult.Rejected) {
+                return Result.failure(IllegalArgumentException(policy.reason))
+            }
             val strongHash = PasswordHasher.hashPin(clean)
             scope.launch {
                 prefs.setAdminPinHash(strongHash)
@@ -107,39 +128,43 @@ class AdminCommandController(
                     )
                 )
             }
-            pinAttemptLimiter.reset("admin_pin_unlock")
+            pinLockoutGuard.recordSuccess("admin_console", "device")
+            lastAdminActivityMs = System.currentTimeMillis()
             _adminUnlocked.value = true
             onToast("Admin PIN saved & console unlocked")
             Result.success(Unit)
         } else if (PasswordHasher.verifyPin(clean, existingHash)) {
-            if (!existingHash.startsWith("pbkdf2$")) {
+            if (PasswordHasher.needsRehash(existingHash)) {
                 val upgraded = PasswordHasher.hashPin(clean)
                 scope.launch { prefs.setAdminPinHash(upgraded) }
             }
-            pinAttemptLimiter.reset("admin_pin_unlock")
+            pinLockoutGuard.recordSuccess("admin_console", "device")
+            lastAdminActivityMs = System.currentTimeMillis()
             _adminUnlocked.value = true
             onToast("Admin Console unlocked")
             Result.success(Unit)
         } else {
+            val locked = pinLockoutGuard.recordFailure("admin_console")
             scope.launch {
                 repo.insertSystemHealthLog(
                     SystemHealthLogEntity(
-                        severity = "WARNING",
+                        severity = if (locked != null) "CRITICAL" else "WARNING",
                         category = "AUTH",
                         source = "AdminAuth",
-                        issue = "Failed Admin Console unlock attempt",
+                        issue = if (locked != null) "Admin Console temporarily locked after repeated failures" else "Failed Admin Console unlock attempt",
                         rootCause = "Incorrect Admin PIN entered",
-                        repairAction = "Blocked unauthorized modification attempt",
+                        repairAction = locked?.reason ?: "Blocked unauthorized modification attempt",
                         verificationStatus = "VERIFIED"
                     )
                 )
             }
-            Result.failure(IllegalArgumentException("Incorrect Admin PIN."))
+            Result.failure(IllegalArgumentException(locked?.reason ?: "Incorrect Admin PIN."))
         }
     }
 
     fun lockAdminConsole() {
         _adminUnlocked.value = false
+        lastAdminActivityMs = 0L
         _uiState.value = AiCommandUiState.Idle
     }
 
@@ -149,7 +174,7 @@ class AdminCommandController(
         codEnabled: Boolean,
         onlineEnabled: Boolean
     ) {
-        if (!_adminUnlocked.value) {
+        if (!ensureActiveAdminSession()) {
             _uiState.value = AiCommandUiState.Error("Admin authentication required before issuing update commands.")
             return
         }
@@ -250,7 +275,7 @@ class AdminCommandController(
     }
 
     fun approvePreviewAndDeploy(preview: AiCommandUiState.PreviewReady) {
-        if (!_adminUnlocked.value) return
+        if (!ensureActiveAdminSession()) return
         if (preview.validation is ConfigValidationResult.Invalid) {
             _uiState.value = AiCommandUiState.Error(
                 "Blocked unsafe update: ${preview.validation.reasons.joinToString("; ")}"
@@ -359,7 +384,7 @@ class AdminCommandController(
     }
 
     fun restoreCheckpoint(checkpoint: ConfigCheckpointEntity) {
-        if (!_adminUnlocked.value) {
+        if (!ensureActiveAdminSession()) {
             _uiState.value = AiCommandUiState.Error("Admin authentication required before restoring configuration checkpoints.")
             onToast("Unlock Admin Console first to restore a checkpoint")
             return
@@ -424,8 +449,8 @@ class AdminCommandController(
                     severity = "WARNING",
                     category = "API",
                     source = "AdminAiRepository",
-                    issue = "AI update planning failed for: ${command.take(60)}",
-                    rootCause = message,
+                    issue = LogRedactor.redact("AI update planning failed for: ${command.take(60)}"),
+                    rootCause = LogRedactor.redact(message),
                     repairAction = "Preserved active configuration without mutation",
                     verificationStatus = "VERIFIED"
                 )

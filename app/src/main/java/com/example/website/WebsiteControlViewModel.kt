@@ -16,7 +16,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
-import java.util.UUID
+import com.example.security.AccountLockoutGuard
+import com.example.security.AuthSessionManager
+import com.example.security.LockoutCheckResult
+import com.example.security.LogRedactor
+import com.example.security.PasswordPolicyResult
+import com.example.security.PasswordPolicyValidator
 
 data class WebsiteFeatureFlag(
     val key: String,
@@ -137,6 +142,12 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
     val featureFlags: StateFlow<List<WebsiteFeatureFlag>> = settings
         .map { WebsiteFeatureDefaults.fromJson(it.websiteFeaturesJson) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), WebsiteFeatureDefaults.defaults)
+
+    private val authSessionManager = AuthSessionManager()
+    private val authLockoutGuard = AccountLockoutGuard(maxAccountAttemptsPerWindow = 5, windowMs = 5 * 60_000L)
+    private val otpLockoutGuard = AccountLockoutGuard(maxAccountAttemptsPerWindow = 5, windowMs = 5 * 60_000L)
+    private var lastAcceptedTotpStep: Long = Long.MIN_VALUE
+    private var recoveryCodeHashes: List<String> = emptyList()
 
     private val currentDeviceId: String by lazy {
         try {
@@ -274,7 +285,12 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun recordUserActivity() {
-        if (_session.value.isAuthenticated) {
+        val snap = _session.value
+        if (snap.isAuthenticated) {
+            if (!authSessionManager.touchActivity(snap.sessionToken)) {
+                logoutSession("Session expired automatically due to inactivity or max lifetime.")
+                return
+            }
             _session.update { it.copy(lastActivityMillis = System.currentTimeMillis()) }
         }
     }
@@ -285,6 +301,12 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
             return Result.failure(IllegalArgumentException("Enter a 4 to 8 digit numeric Admin PIN."))
         }
         val cleanEmail = emailInput.trim().lowercase()
+        val acctKey = cleanEmail.ifBlank { "owner_default" }
+        val gate = authLockoutGuard.checkAllowed(acctKey, currentDeviceId.ifBlank { "device" })
+        if (gate is LockoutCheckResult.LockedOut) {
+            logAuditAsync("CRITICAL", "AUTH", "AdminLogin", "Blocked locked-out login for $acctKey", gate.reason)
+            return Result.failure(IllegalStateException(gate.reason))
+        }
         val currentSettings = settings.value
         val existingUsers = adminUsers.value
         val matchedUser = existingUsers.firstOrNull { it.email.equals(cleanEmail, ignoreCase = true) }
@@ -292,6 +314,10 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
 
         // First-time owner PIN enrollment
         if (currentSettings.adminPinHash.isBlank() && (matchedUser == null || matchedUser.pinHash.isBlank())) {
+            val policy = PasswordPolicyValidator.validateNewPin(cleanPin)
+            if (policy is PasswordPolicyResult.Rejected) {
+                return Result.failure(IllegalArgumentException(policy.reason))
+            }
             val hashed = PasswordHasher.hashPin(cleanPin)
             viewModelScope.launch {
                 prefs.setAdminPinHash(hashed)
@@ -301,6 +327,7 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
                     role = AdminRole.SUPER_ADMIN.name
                 )).copy(pinHash = hashed, isActive = true, lastLoginMillis = System.currentTimeMillis())
                 val id = wDao.upsertAdminUser(userToSave)
+                authLockoutGuard.recordSuccess(acctKey, currentDeviceId.ifBlank { "device" })
                 completeSessionLogin(userToSave.copy(id = if (userToSave.id == 0L) id else userToSave.id))
                 logAudit("INFO", "AUTH", "AdminLogin", "Initial Super Admin PIN created for ${userToSave.email}", "PBKDF2-SHA256 salted hash stored")
             }
@@ -314,9 +341,26 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
             return Result.failure(IllegalArgumentException("This admin account is disabled."))
         }
         if (!PasswordHasher.verifyPin(cleanPin, targetHash)) {
-            logAuditAsync("WARNING", "AUTH", "AdminLogin", "Failed login attempt for ${matchedUser?.email ?: cleanEmail}", "Invalid PIN rejected")
-            return Result.failure(IllegalArgumentException("Incorrect Admin PIN."))
+            val locked = authLockoutGuard.recordFailure(acctKey)
+            logAuditAsync(
+                if (locked != null) "CRITICAL" else "WARNING",
+                "AUTH",
+                "AdminLogin",
+                if (locked != null) "Account temporarily locked for ${matchedUser?.email ?: cleanEmail}" else "Failed login attempt for ${matchedUser?.email ?: cleanEmail}",
+                locked?.reason ?: "Invalid PIN rejected"
+            )
+            return Result.failure(IllegalArgumentException(locked?.reason ?: "Incorrect Admin PIN."))
         }
+
+        // Transparently upgrade legacy SHA-256 or lower-iteration hashes on successful sign-in
+        if (PasswordHasher.needsRehash(targetHash)) {
+            val upgraded = PasswordHasher.hashPin(cleanPin)
+            viewModelScope.launch {
+                if (currentSettings.adminPinHash == targetHash) prefs.setAdminPinHash(upgraded)
+                matchedUser?.let { wDao.updateAdminUser(it.copy(pinHash = upgraded)) }
+            }
+        }
+        authLockoutGuard.recordSuccess(acctKey, currentDeviceId.ifBlank { "device" })
 
         val verifiedUser = matchedUser ?: AdminUserEntity(
             id = 1L,
@@ -339,31 +383,70 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
         }
 
         completeSessionLogin(verifiedUser)
-        logAuditAsync("INFO", "AUTH", "AdminLogin", "Admin signed in (${verifiedUser.role}): ${verifiedUser.email}", "Issued in-memory session token")
+        logAuditAsync("INFO", "AUTH", "AdminLogin", "Admin signed in (${verifiedUser.role}): ${verifiedUser.email}", "Issued rotated 256-bit in-memory session token")
         return Result.success("UNLOCKED")
     }
 
     fun verifyTotpChallenge(codeInput: String): Result<Unit> {
         val pending = _session.value.pendingUser ?: return Result.failure(IllegalStateException("No pending 2FA session."))
-        val secret = SecureTokenStore.decrypt(settings.value.encryptedTotpSecret)
-        if (secret.isBlank() || !TotpManager.verifyCode(secret, codeInput)) {
-            logAuditAsync("WARNING", "AUTH", "2FA", "Invalid 2FA TOTP code for ${pending.email}", "Blocked session issuance")
-            return Result.failure(IllegalArgumentException("Invalid 6-digit authenticator code."))
+        val gate = otpLockoutGuard.checkAllowed("otp:${pending.email}", currentDeviceId.ifBlank { "device" })
+        if (gate is LockoutCheckResult.LockedOut) {
+            logAuditAsync("CRITICAL", "AUTH", "2FA", "2FA temporarily locked for ${pending.email}", gate.reason)
+            return Result.failure(IllegalStateException(gate.reason))
         }
-        completeSessionLogin(pending)
-        logAuditAsync("INFO", "AUTH", "2FA", "2FA verified for ${pending.email}", "Authenticated session established")
-        return Result.success(Unit)
+        val secret = SecureTokenStore.decrypt(settings.value.encryptedTotpSecret)
+        val matchedStep = if (secret.isNotBlank()) {
+            TotpManager.verifyCodeWithStep(secret, codeInput, lastAcceptedStep = lastAcceptedTotpStep)
+        } else null
+        if (matchedStep != null) {
+            lastAcceptedTotpStep = matchedStep
+            otpLockoutGuard.recordSuccess("otp:${pending.email}", currentDeviceId.ifBlank { "device" })
+            completeSessionLogin(pending)
+            logAuditAsync("INFO", "AUTH", "2FA", "2FA verified for ${pending.email}", "Authenticated session established (replay-protected)")
+            return Result.success(Unit)
+        }
+        // Fallback: single-use hashed backup recovery code
+        val recovery = TotpManager.consumeRecoveryCode(codeInput, recoveryCodeHashes)
+        if (recovery != null) {
+            recoveryCodeHashes = recovery.second
+            otpLockoutGuard.recordSuccess("otp:${pending.email}", currentDeviceId.ifBlank { "device" })
+            completeSessionLogin(pending)
+            logAuditAsync("WARNING", "AUTH", "2FA", "Single-use recovery code used for ${pending.email}", "${recovery.second.size} code(s) remaining")
+            return Result.success(Unit)
+        }
+        val locked = otpLockoutGuard.recordFailure("otp:${pending.email}")
+        logAuditAsync(
+            if (locked != null) "CRITICAL" else "WARNING",
+            "AUTH",
+            "2FA",
+            "Invalid or replayed 2FA code for ${pending.email}",
+            locked?.reason ?: "Blocked session issuance"
+        )
+        return Result.failure(IllegalArgumentException(locked?.reason ?: "Invalid or already-used 6-digit authenticator code."))
+    }
+
+    fun generateBackupRecoveryCodes(): List<String> {
+        if (!requirePermission(AdminPermission.MANAGE_SECURITY_AND_RBAC, "Generate 2FA Recovery Codes")) return emptyList()
+        val plaintextCodes = TotpManager.generateRecoveryCodes(8)
+        recoveryCodeHashes = plaintextCodes.map { PasswordHasher.hashSecret(TotpManager.normalizeRecoveryCode(it)) }
+        logAuditAsync("INFO", "SECURITY", "2FA", "Generated ${plaintextCodes.size} single-use backup recovery codes", "Stored solely as salted PBKDF2 hashes")
+        return plaintextCodes
     }
 
     private fun completeSessionLogin(user: AdminUserEntity) {
         val now = System.currentTimeMillis()
+        val prevToken = _session.value.sessionToken
+        if (prevToken.isNotBlank()) {
+            authSessionManager.invalidateSession(prevToken, "Rotated session on new sign-in")
+        }
+        val issued = authSessionManager.createSession(user.email.ifBlank { user.id.toString() }, user.role)
         _session.value = AdminSessionState(
             isAuthenticated = true,
             activeUserId = user.id,
             displayName = user.displayName,
             email = user.email,
             role = AdminRole.fromCode(user.role),
-            sessionToken = UUID.randomUUID().toString(),
+            sessionToken = issued.sessionId,
             lastActivityMillis = now,
             pendingTotpChallenge = false,
             pendingUser = null
@@ -377,6 +460,9 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
 
     fun logoutSession(reason: String = "Admin locked console manually.") {
         val prev = _session.value
+        if (prev.sessionToken.isNotBlank()) {
+            authSessionManager.invalidateSession(prev.sessionToken, reason)
+        }
         _session.value = AdminSessionState()
         if (prev.isAuthenticated) {
             logAuditAsync("INFO", "AUTH", "SessionLock", reason, "Cleared active session token")
@@ -870,9 +956,26 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
         if (!requirePermission(AdminPermission.MANAGE_SECURITY_AND_RBAC, "Disable 2FA")) return
         viewModelScope.launch {
             prefs.saveTwoFactorConfig(false, "")
+            recoveryCodeHashes = emptyList()
+            lastAcceptedTotpStep = Long.MIN_VALUE
             logAudit("WARNING", "SECURITY", "2FA", "Disabled Two-Factor Authentication", "Disabled by Super Admin")
             emitToast("2FA disabled")
         }
+    }
+
+    fun disableTwoFactorWithVerification(codeInput: String): Result<Unit> {
+        if (!requirePermission(AdminPermission.MANAGE_SECURITY_AND_RBAC, "Disable 2FA")) {
+            return Result.failure(SecurityException("Super Admin authorization required."))
+        }
+        val secret = SecureTokenStore.decrypt(settings.value.encryptedTotpSecret)
+        val totpOk = secret.isNotBlank() && TotpManager.verifyCodeWithStep(secret, codeInput, lastAcceptedTotpStep) != null
+        val recoveryOk = !totpOk && TotpManager.consumeRecoveryCode(codeInput, recoveryCodeHashes) != null
+        if (!totpOk && !recoveryOk) {
+            logAuditAsync("WARNING", "SECURITY", "2FA", "Rejected 2FA disable without valid verification code", "Blocked unauthorized MFA downgrade")
+            return Result.failure(IllegalArgumentException("Enter a valid 6-digit authenticator code or backup recovery code."))
+        }
+        disableTwoFactor()
+        return Result.success(Unit)
     }
 
     fun updateSessionTimeout(minutes: Int) {
@@ -891,8 +994,9 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
             emitToast("Enter valid admin name and email.")
             return
         }
-        if (pin.length !in 4..8 || !pin.all { it.isDigit() }) {
-            emitToast("Set a 4–8 digit PIN for the new admin user.")
+        val pinPolicy = PasswordPolicyValidator.validateNewPin(pin)
+        if (pinPolicy is PasswordPolicyResult.Rejected) {
+            emitToast(pinPolicy.reason)
             return
         }
         viewModelScope.launch {
@@ -905,7 +1009,8 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
                     isActive = true
                 )
             )
-            logAudit("INFO", "SECURITY", "RBAC", "Added/updated admin '$cleanEmail' (${role.name})", "Salted PBKDF2 hash stored")
+            authSessionManager.invalidateAllSessionsForUser(cleanEmail, "Admin credentials updated")
+            logAudit("INFO", "SECURITY", "RBAC", "Added/updated admin '$cleanEmail' (${role.name})", "Salted PBKDF2-HMAC-SHA256 hash stored; prior sessions invalidated")
             emitToast("Saved admin user '$cleanName'")
         }
     }
@@ -952,9 +1057,9 @@ class WebsiteControlViewModel(application: Application) : AndroidViewModel(appli
                 severity = severity,
                 category = category,
                 source = source,
-                issue = issue,
+                issue = LogRedactor.redact(issue),
                 rootCause = "Actor: ${_session.value.displayName.ifBlank { "Unauthenticated" }} (${_session.value.role.name})",
-                repairAction = action,
+                repairAction = LogRedactor.redact(action),
                 verificationStatus = "VERIFIED"
             )
         )

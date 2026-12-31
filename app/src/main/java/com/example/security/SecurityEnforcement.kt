@@ -166,6 +166,8 @@ enum class SecurityAuditOutcome(val code: String) {
     DENIED("denied"),
     CONSENT_GRANTED("consent_granted"),
     REVOKED("revoked"),
+    LOCKED("locked"),
+    ALERT("alert"),
     ENDED("ended"),
     ERROR("error")
 }
@@ -182,9 +184,13 @@ data class SecurityAuditEntry(
 
 /**
  * Append-only in-memory security audit trail (also mirrored to Firestore `security_audit_logs`
- * when signed in). Records cannot be edited or deleted once appended.
+ * when signed in). Records cannot be edited or deleted once appended, and all sensitive values
+ * are masked by [LogRedactor] prior to storage.
  */
-class SecurityAuditTrail(private val maxEntries: Int = 200) {
+class SecurityAuditTrail(
+    private val maxEntries: Int = 200,
+    private val onSecurityAlert: ((SecurityAuditEntry) -> Unit)? = null
+) {
     private val entries = CopyOnWriteArrayList<SecurityAuditEntry>()
 
     fun record(
@@ -199,11 +205,18 @@ class SecurityAuditTrail(private val maxEntries: Int = 200) {
             targetUid = targetUid.trim().take(128).ifEmpty { "unknown" },
             action = action.trim().take(80),
             outcome = outcome,
-            details = details.trim().take(300)
+            details = LogRedactor.redact(details.trim()).take(300)
         )
         entries.add(0, entry)
         while (entries.size > maxEntries) {
             entries.removeAt(entries.lastIndex)
+        }
+        if (outcome == SecurityAuditOutcome.ALERT ||
+            outcome == SecurityAuditOutcome.LOCKED ||
+            outcome == SecurityAuditOutcome.REVOKED ||
+            outcome == SecurityAuditOutcome.DENIED
+        ) {
+            onSecurityAlert?.invoke(entry)
         }
         return entry
     }

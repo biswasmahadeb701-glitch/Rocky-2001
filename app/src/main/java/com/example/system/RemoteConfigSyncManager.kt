@@ -107,6 +107,7 @@ object RemoteConfigSyncManager {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
                 setRequestProperty("Accept", "application/json")
                 if (bearerToken.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")

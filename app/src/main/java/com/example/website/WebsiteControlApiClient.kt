@@ -145,6 +145,7 @@ object WebsiteControlApiClient {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
                 setRequestProperty("Accept", "application/json")
                 if (bearerToken.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")
@@ -271,6 +272,7 @@ object WebsiteControlApiClient {
                 requestMethod = "POST"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Authorization", "Bearer ${token.trim()}")
                 setRequestProperty("Accept", "application/vnd.github+json")
@@ -312,6 +314,7 @@ object WebsiteControlApiClient {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
                 setRequestProperty("Accept", "application/vnd.github+json")
                 setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
                 if (token.isNotBlank()) {
